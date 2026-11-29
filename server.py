@@ -5052,7 +5052,7 @@ def render_dashboard_page(
             + f"<span>Updated {html.escape(str(active_note_meta['updated_at'])[:10])} by <strong>{html.escape(str(active_note_meta['updated_by']))}</strong></span>"
             + f"{active_download_btn}</div>"
             + active_page_tags_html
-            + note_html
+            + f"<article class='doc-article'>{note_html}</article>"  # reading modes take only this
             + f"<div class='doc-source-foot'>Source file: <span class='meta-mono'>{html.escape(str(active_note_meta['path']))}</span></div>"
             + pager_html
             + connected_html
@@ -5094,12 +5094,17 @@ def render_dashboard_page(
         "</form>"
     )
 
+    page_title = html.escape(
+        f"{_humanize_note_title(str(active_note_meta['title']), active_path_str)} · {dashboard_title}"
+        if active_note_meta
+        else f"{dashboard_title} · Vault & Memory Hub"
+    )
     return f"""<!doctype html>
 <html lang="en" data-theme="{theme_mode}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{html.escape(dashboard_title)} · Vault &amp; Memory Hub</title>
+  <title>{page_title}</title>
   <style>
 {DASHBOARD_CSS}
   </style>

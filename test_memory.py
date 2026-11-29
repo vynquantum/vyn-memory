@@ -2162,6 +2162,10 @@ class TestVynMemory(unittest.TestCase):
         page = srv.render_dashboard_page(c, "owner", selected_note="projects/book/epsilon.md", scope_filter="projects", session_token="s1")
         self.assertRegex(page, r'pager-prev" href="[^"]*note=projects/book/gamma\.md')
         self.assertRegex(page, r'pager-next" href="[^"]*note=projects/book/beta\.md')
+        # reading modes (Chrome/Edge) get only the note: one <article>, and the tab shows the note's title
+        self.assertEqual(page.count("<article class='doc-article'>"), 1)
+        self.assertNotIn("pager-nav", page.split("<article class='doc-article'>")[1].split("</article>")[0])
+        self.assertNotIn("<title>Vyn", page)
         # 6. folders are never mixed: the map's book_order puts "later" before "book", whatever the note orders
         w("projects/later/00-map.md", "---\nbook_order: 1\n---\n# Later\n")
         w("projects/later/x.md", "# x\n", order=900)
