@@ -72,6 +72,8 @@ M upload <file.pdf|.docx|.md> --scope <scope> --title "<title>"
 M list-notes [--scope <scope>]         # the whole index; large, prefer search
 ```
 
+Before writing notes in an area, read its `00-AI-INSTRUCTIONS.md` if it has one (e.g. `career/00-AI-INSTRUCTIONS.md`); it sets that area's note format.
+
 In a note, `- [category] text #tag` lines are indexed as searchable observations, and
 `- relation [[Other Note]]` lines become links that `context` follows.
 

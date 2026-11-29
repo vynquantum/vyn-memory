@@ -3082,7 +3082,9 @@ def handle_jsonrpc_message(conn: sqlite3.Connection, actor: str, msg: dict[str, 
                     f"You can write to {', '.join(writable_scopes_for(actor))}. "
                     "Before saving or relying on a changing claim, call memory_check_facts to check active facts and retired history; "
                     "always pass a stable 'subject' slug on memory_remember_fact so newer state supersedes older facts cleanly, "
-                    "and reconcile any returned potential_conflicts with memory_forget_fact."
+                    "and reconcile any returned potential_conflicts with memory_forget_fact. "
+                    "Before writing notes in an area, read that area's 00-AI-INSTRUCTIONS.md if it has one "
+                    "(for example career/00-AI-INSTRUCTIONS.md): it sets the note format there."
                 ),
             },
         }
