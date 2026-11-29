@@ -24,5 +24,26 @@
 - `repos/vyn-memory/test_memory.py` (`test_confluence_tag_navigation_and_study_order`).
 - `dockers/vynstack/memory.json` (`dashboard.pinned` Quick Access entries).
 
+## Study order rules (29 Nov 2026)
+
+- **One sort rule everywhere** (`note_sort_key` in `server.py`): within a folder, `order` ascending, then path.
+  Used by `memory_list_notes` / `GET /api/v1/notes`, `INDEX.md`, the website sidebar and tag pages, and related/connected notes.
+  Search results stay ranked by relevance.
+- **Views that span folders never compare `order` across folders.** They group by folder first. A folder's position comes from
+  `book_order: <n>` in its `00-*` map note; otherwise from the order its `00-*` note is linked in a `00-START-HERE.md`;
+  otherwise after those, by folder path.
+- **Previous / Next always stays inside the note's own folder**, in that folder's order (the middle shows `<folder> (i/n)`).
+- **Setting the order:**
+  - MCP `memory_write_note` `order` (optional integer; omitted on an update = keep the current value);
+  - MCP `memory_set_order(path, order)` (changes only the front matter `order:`; the body is untouched);
+  - `POST /api/v1/order`, CLI `set-order <path> <n>` and `write-note --order <n>`;
+  - or `order:` in the front matter by hand (CRLF/BOM files from Windows editors are read too).
+  Front matter sent inside `content` is merged into the real front matter, not left as a second block.
+- **Convention:** `00-*` maps and indexes 0 (automatic), notes 10, 20, 30… in study order (insert 15 between 10 and 20).
+  Unordered notes default to 1000, so they come last, alphabetically.
+- **Moves keep the order** (`memory_move_note`): when the position came from the old file name (`00-`, `12-`), it is
+  written into the front matter so the rename doesn't change it.
+- Tests: `test_note_order_set_keep_frontmatter_pager_and_move`.
+
 ## Still to do
 - Optional multi-tag intersection filtering (`?tag=dsa+bitwise`) if ever needed.

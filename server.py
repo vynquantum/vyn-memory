@@ -556,6 +556,7 @@ CREATE TABLE IF NOT EXISTS notes (
     summary TEXT NOT NULL DEFAULT '',
     tags TEXT NOT NULL DEFAULT '[]',
     sort_order INTEGER NOT NULL DEFAULT 1000,
+    book_order INTEGER,
     body TEXT NOT NULL,
     updated_by TEXT NOT NULL DEFAULT 'owner',
     updated_at TEXT NOT NULL,
@@ -652,6 +653,9 @@ def ensure_schema_migrations(conn: sqlite3.Connection) -> None:
     if "sort_order" not in note_cols:
         conn.execute("ALTER TABLE notes ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 1000")
         conn.execute("UPDATE notes SET sha256 = ''")
+    if "book_order" not in {r["name"] for r in conn.execute("PRAGMA table_info(notes)").fetchall()}:
+        conn.execute("ALTER TABLE notes ADD COLUMN book_order INTEGER")
+        conn.execute("UPDATE notes SET sha256 = ''")  # re-read every note's front matter once
     link_cols = {r["name"] for r in conn.execute("PRAGMA table_info(note_links)").fetchall()}
     if "relation_type" not in link_cols:
         conn.execute("ALTER TABLE note_links ADD COLUMN relation_type TEXT NOT NULL DEFAULT 'links_to'")
@@ -1057,6 +1061,7 @@ def _clean_frontmatter_scalar(val: object) -> str:
 
 
 def parse_frontmatter(raw: str) -> tuple[dict[str, object], str]:
+    raw = raw.removeprefix("\ufeff").replace("\r\n", "\n")  # Windows editors: BOM and CRLF
     if not raw.startswith("---\n"):
         return {}, raw
     end = raw.find("\n---\n", 4)
@@ -1168,6 +1173,12 @@ def _count_tags(notes: list[dict[str, object]]) -> Counter[str]:
     return Counter(tg for n in notes for tg in _note_tags_norm(n))
 
 
+def _parse_book_order(meta: dict[str, object]) -> int | None:
+    """A folder's position in its area, from `book_order:` in its 00-* map note (None if absent/invalid)."""
+    raw = str(meta.get("book_order") or "").split("#", 1)[0].strip()
+    return int(raw) if raw.isdigit() and int(raw) <= 999999 else None
+
+
 def _parse_sort_order(meta: dict[str, object], rel_path: str) -> int:
     raw = meta.get("order")
     if raw is not None and not isinstance(raw, bool):
@@ -1188,6 +1199,39 @@ def _parse_sort_order(meta: dict[str, object], rel_path: str) -> int:
     return 1000
 
 
+def _note_folder(path: str) -> str:
+    return path.rsplit("/", 1)[0] if "/" in path else ""
+
+
+def folder_positions(conn: sqlite3.Connection) -> dict[str, tuple[int, int]]:
+    """Each folder's place in its book, for views that span folders. (0, n): `book_order: n` in the folder's
+    00-* map note. (1, n): else the n-th folder whose 00-* note a 00-START-HERE note links to. Folders with
+    neither sort after these (see note_sort_key). Order numbers are never compared across folders."""
+    pos: dict[str, tuple[int, int]] = {}
+    for r in conn.execute("SELECT path, book_order FROM notes WHERE book_order IS NOT NULL ORDER BY path").fetchall():
+        if Path(r["path"]).name.lower().startswith("00-"):
+            pos.setdefault(_note_folder(r["path"]), (0, int(r["book_order"])))
+    names: dict[str, str] = {}
+    for (pth,) in conn.execute("SELECT path FROM notes ORDER BY path").fetchall():
+        low = pth.lower().removesuffix(".md")
+        names.setdefault(low, pth)
+        names.setdefault(low.rsplit("/", 1)[-1], pth)
+    n = 0
+    for r in conn.execute("SELECT body FROM notes WHERE lower(path) LIKE '%00-start-here.md' ORDER BY path").fetchall():
+        for m in _WIKILINK_RE.finditer(r["body"]):
+            hit = names.get(m.group(1).strip().removeprefix("memory/").lower().removesuffix(".md"))
+            if hit and Path(hit).name.lower().startswith("00-") and _note_folder(hit) not in pos:
+                pos[_note_folder(hit)] = (1, n)
+                n += 1
+    return pos
+
+
+def note_sort_key(path: str, order: object, positions: dict[str, tuple[int, int]]) -> tuple:
+    """The one sort rule: folder (by book position, then path), then `order` ascending, then path."""
+    folder = _note_folder(path)
+    return (positions.get(folder, (2, 0)), folder, int(order) if isinstance(order, int) else 1000, path)
+
+
 def index_note_row(
     conn: sqlite3.Connection,
     rel_path: str,
@@ -1200,24 +1244,26 @@ def index_note_row(
     updated_at: str,
     sha256: str,
     sort_order: int = 1000,
+    book_order: int | None = None,
 ) -> None:
     tags_json = json.dumps(tags)
     conn.execute(
         """
-        INSERT INTO notes(path, scope, title, summary, tags, sort_order, body, updated_by, updated_at, sha256)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO notes(path, scope, title, summary, tags, sort_order, book_order, body, updated_by, updated_at, sha256)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(path) DO UPDATE SET
             scope=excluded.scope,
             title=excluded.title,
             summary=excluded.summary,
             tags=excluded.tags,
             sort_order=excluded.sort_order,
+            book_order=excluded.book_order,
             body=excluded.body,
             updated_by=excluded.updated_by,
             updated_at=excluded.updated_at,
             sha256=excluded.sha256
         """,
-        (rel_path, scope, title, summary, tags_json, int(sort_order), body, updated_by, updated_at, sha256),
+        (rel_path, scope, title, summary, tags_json, int(sort_order), book_order, body, updated_by, updated_at, sha256),
     )
     conn.execute("DELETE FROM notes_fts WHERE path = ?", (rel_path,))
     conn.execute(
@@ -1391,6 +1437,7 @@ def sync_vault_notes(conn: sqlite3.Connection) -> None:
                     or datetime.fromtimestamp(st.st_mtime, LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
                 )
                 sort_order = _parse_sort_order(meta, rel)
+                book_order = _parse_book_order(meta)
             else:
                 ext_tag = "docx" if fname_low.endswith(".docx") else "pdf"
                 if ext_tag == "docx":
@@ -1403,8 +1450,11 @@ def sync_vault_notes(conn: sqlite3.Connection) -> None:
                 updated_by = "owner"
                 updated_at = datetime.fromtimestamp(st.st_mtime, LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
                 sort_order = _parse_sort_order({}, rel)
+                book_order = None
 
-            index_note_row(conn, rel, scope, title, summary, tags, body, updated_by, updated_at, sha, sort_order=sort_order)
+            index_note_row(
+                conn, rel, scope, title, summary, tags, body, updated_by, updated_at, sha, sort_order=sort_order, book_order=book_order
+            )
             dirty = True
 
     for old_path in db_hashes:
@@ -1429,8 +1479,10 @@ def refresh_human_dashboards(conn: sqlite3.Connection) -> None:
         "SELECT * FROM facts WHERE status != 'active' ORDER BY updated_at DESC, id DESC LIMIT 50"
     ).fetchall()
     notes = conn.execute(
-        "SELECT path, scope, title, summary, tags, updated_by, updated_at FROM notes ORDER BY scope ASC, path ASC"
+        "SELECT path, scope, title, summary, tags, sort_order, updated_by, updated_at FROM notes ORDER BY scope ASC, path ASC"
     ).fetchall()
+    positions = folder_positions(conn)
+    notes = sorted(notes, key=lambda r: (r["scope"], note_sort_key(r["path"], r["sort_order"], positions)))
 
     snap_lines = [
         "---",
@@ -1893,7 +1945,10 @@ def op_write_note(
         check_write_permission(actor, infer_vault_scope(rel_path))
         if mode not in ("replace", "append", "section"):
             raise MemoryError("mode must be one of: 'replace', 'append', 'section'")
-        if not (content or "").strip():
+        # Front matter sent inside `content` (e.g. "---\norder: 7\n---\n# X") is merged into the note's real
+        # front matter instead of becoming a second block in the body, which the indexer would never read.
+        content_meta, content = parse_frontmatter((content or "").lstrip())
+        if not content.strip():
             raise MemoryError("Note content cannot be empty")
 
         target = assert_safe_vault_path(VAULT_DIR / rel_path)
@@ -1916,18 +1971,21 @@ def op_write_note(
         heading_match = re.search(r"^#\s+(.+)$", final_body, flags=re.M)
         final_title = (
             title.strip()
+            or str(content_meta.get("title") or "")
             or str(existing_meta.get("title") or "")
             or (heading_match.group(1).strip() if heading_match else Path(rel_path).stem.replace("-", " ").title())
         )
         if not re.search(r"^#\s+", final_body, flags=re.M):
             final_body = f"# {final_title}\n\n{final_body}"
 
-        final_summary = summary.strip() or str(existing_meta.get("summary") or "")
+        final_summary = summary.strip() or str(content_meta.get("summary") or "") or str(existing_meta.get("summary") or "")
         existing_tags = existing_meta.get("tags") if isinstance(existing_meta.get("tags"), list) else []
-        final_tags = list(dict.fromkeys([*(tags or []), *[str(t) for t in existing_tags]]))
+        content_tags = content_meta.get("tags") if isinstance(content_meta.get("tags"), list) else []
+        final_tags = list(dict.fromkeys([*(tags or []), *[str(t) for t in content_tags], *[str(t) for t in existing_tags]]))
         ts = now_local()
 
         meta_to_write = dict(existing_meta)
+        meta_to_write.update({k: v for k, v in content_meta.items() if k not in ("scope", "updated_by", "updated_at")})
         meta_to_write.update(
             {
                 "title": final_title,
@@ -1959,6 +2017,7 @@ def op_write_note(
             ts,
             sha,
             sort_order=sort_order,
+            book_order=_parse_book_order(meta_to_write),
         )
         conn.commit()
         refresh_human_dashboards(conn)
@@ -1976,6 +2035,39 @@ def op_write_note(
         }
 
 
+def _order_arg(raw: object) -> int | None:
+    """Validate an `order` argument: None/empty = not given; else an integer 0..999999."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if isinstance(raw, (bool, float)):
+        raise MemoryError(f"Invalid integer for order: {raw!r}")
+    val = _safe_int(raw, "order", default=0)
+    if not 0 <= val <= 999999:
+        raise MemoryError("order must be an integer between 0 and 999999")
+    return val
+
+
+def op_set_order(conn: sqlite3.Connection, actor: str, *, path: str, order: object) -> dict[str, object]:
+    """Change only a note's `order:` front matter (its study position in its folder); the body is not touched."""
+    val = _order_arg(order)
+    if val is None:
+        raise MemoryError("order is required")
+    with DB_LOCK:
+        sync_vault_notes(conn)
+        scope, rel = normalize_note_path(path)
+        if not conn.execute("SELECT 1 FROM notes WHERE path = ?", (rel,)).fetchone():
+            raise MemoryError(f"Note {path!r} not found")
+        check_write_permission(actor, scope)
+        check_write_permission(actor, infer_vault_scope(rel))
+        meta, body = parse_frontmatter(read_vault_file(rel)[0].decode("utf-8", errors="replace"))
+        meta["order"] = val
+        atomic_write_text(assert_safe_vault_path(VAULT_DIR / rel), format_frontmatter(meta, body))
+        _VAULT_STAT_CACHE.pop(rel, None)
+        sync_vault_notes(conn)
+        refresh_human_dashboards(conn)
+        return {"status": "ordered", "actor": actor, "path": rel, "order": val}
+
+
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)((?:[|#][^\]]*)?)\]\]")
 
 
@@ -1986,7 +2078,8 @@ def op_move_note(conn: sqlite3.Connection, actor: str, *, path: str, new_path: s
     with DB_LOCK:
         sync_vault_notes(conn)
         old_scope, old_rel = normalize_note_path(path, allow_binary_ext=True)
-        if not conn.execute("SELECT 1 FROM notes WHERE path = ?", (old_rel,)).fetchone():
+        old_row = conn.execute("SELECT sort_order FROM notes WHERE path = ?", (old_rel,)).fetchone()
+        if not old_row:
             raise MemoryError(f"Note {path!r} not found")
         new_scope, new_rel = normalize_note_path(new_path, allow_binary_ext=True)
         old_ext, new_ext = Path(old_rel).suffix.lower(), Path(new_rel).suffix.lower()
@@ -2014,6 +2107,11 @@ def op_move_note(conn: sqlite3.Connection, actor: str, *, path: str, new_path: s
             os.close(sfd)
             os.close(dfd)
         _VAULT_STAT_CACHE.pop(old_rel, None)
+        if new_ext == ".md":  # keep the study position even when it came from the old file name (00-*, 12-*)
+            meta, body = parse_frontmatter(read_vault_file(new_rel)[0].decode("utf-8", errors="replace"))
+            if _parse_sort_order(meta, new_rel) != int(old_row["sort_order"]):
+                meta["order"] = int(old_row["sort_order"])
+                atomic_write_text(dst, format_frontmatter(meta, body))
 
         # Every way a link can name the file: full path, path without .md, file name, name without .md.
         names = {old_rel.lower(): new_rel, Path(old_rel).name.lower(): Path(new_rel).name}
@@ -2243,10 +2341,13 @@ def op_read_note(conn: sqlite3.Connection, path: str) -> dict[str, object]:
             ph = ",".join("?" for _ in connected_paths)
             connected_notes = [
                 {"path": r["path"], "title": r["title"], "scope": r["scope"], "summary": r["summary"]}
-                for r in conn.execute(
-                    f"SELECT path, title, scope, summary FROM notes WHERE path IN ({ph})",
-                    tuple(sorted(connected_paths)),
-                ).fetchall()
+                for r in sorted(
+                    conn.execute(
+                        f"SELECT path, title, scope, summary, sort_order FROM notes WHERE path IN ({ph})",
+                        tuple(sorted(connected_paths)),
+                    ).fetchall(),
+                    key=lambda r, pos=folder_positions(conn): note_sort_key(r["path"], r["sort_order"], pos),
+                )
             ]
 
         observations = [
@@ -2362,10 +2463,13 @@ def op_build_context(
                     "updated_by": r["updated_by"],
                     "updated_at": r["updated_at"],
                 }
-                for r in conn.execute(
-                    f"SELECT path, scope, title, summary, updated_by, updated_at FROM notes WHERE path IN ({ph})",
-                    tuple(neighbor_paths),
-                ).fetchall()
+                for r in sorted(
+                    conn.execute(
+                        f"SELECT path, scope, title, summary, updated_by, updated_at, sort_order FROM notes WHERE path IN ({ph})",
+                        tuple(neighbor_paths),
+                    ).fetchall(),
+                    key=lambda r, pos=folder_positions(conn): note_sort_key(r["path"], r["sort_order"], pos),
+                )
             ]
 
         all_paths = sorted(visited_paths)
@@ -2432,6 +2536,8 @@ def op_list_notes(conn: sqlite3.Connection, scope: str = "", tag: str = "") -> d
             rows = conn.execute(
                 f"SELECT path, scope, title, summary, tags, sort_order, updated_by, updated_at FROM notes ORDER BY {order_sql}"
             ).fetchall()
+        positions = folder_positions(conn)
+        rows = sorted(rows, key=lambda r: note_sort_key(r["path"], r["sort_order"], positions))
         notes_out: list[dict[str, object]] = []
         for r in rows:
             tag_list = json.loads(r["tags"] or "[]")
@@ -2913,6 +3019,32 @@ MCP_TOOLS = [
                     "default": "replace",
                 },
                 "section": {"type": "string", "description": "Section heading name when mode='section'.", "default": ""},
+                "order": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 999999,
+                    "description": (
+                        "Optional study position inside the note's folder (lower first; maps/indexes 00-* = 0, notes 10, 20, 30…). "
+                        "Omit on an update to keep the current value. Default for a new note: 1000 (after ordered notes)."
+                    ),
+                },
+                "subagent": {"type": "string", "description": "Optional Hermes sub-agent identity.", "default": ""},
+            },
+        },
+    },
+    {
+        "name": "memory_set_order",
+        "description": (
+            "Set a note's study position inside its folder (front matter `order:`) without rewriting its body. "
+            "Previous/Next and folder listings sort by order, then path. Convention: 00-* maps 0, notes 10, 20, 30…"
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "inputSchema": {
+            "type": "object",
+            "required": ["path", "order"],
+            "properties": {
+                "path": {"type": "string", "description": "Vault path of the note, e.g. 'career/embedded/c/c-memory-layout.md'."},
+                "order": {"type": "integer", "minimum": 0, "maximum": 999999, "description": "New position (lower comes first)."},
                 "subagent": {"type": "string", "description": "Optional Hermes sub-agent identity.", "default": ""},
             },
         },
@@ -3030,7 +3162,10 @@ def call_mcp_tool(conn: sqlite3.Connection, actor: str, name: str, arguments: di
             tags=tags,
             mode=str(args.get("mode") or "replace"),
             section=str(args.get("section") or ""),
+            order=_order_arg(args.get("order")),
         )
+    if name == "memory_set_order":
+        return op_set_order(conn, effective_actor, path=str(args.get("path") or ""), order=args.get("order"))
     if name == "memory_move_note":
         return op_move_note(
             conn, effective_actor, path=str(args.get("path") or ""), new_path=str(args.get("new_path") or "")
@@ -3074,7 +3209,7 @@ def handle_jsonrpc_message(conn: sqlite3.Connection, actor: str, msg: dict[str, 
                 },
                 "serverInfo": {
                     "name": "vyn-memory",
-                    "version": "1.3.0",
+                    "version": "1.4.0",
                 },
                 "instructions": (
                     f"Authenticated as '{actor}'. You have complete read access across the unified Obsidian vault "
@@ -4333,10 +4468,6 @@ def render_dashboard_page(
             return raw_ord
         return _parse_sort_order({"order": raw_ord}, str(n["path"]))
 
-    def _note_sort_key(n: dict[str, object]) -> tuple[int, str]:
-        p = str(n["path"])
-        return (_note_order(n), _humanize_note_title(str(n["title"]), p).lower())
-
     sorted_buckets: dict[str, list[dict[str, object]]] = {}
     for b_key, _, _ in DASHBOARD["groups"]:
         b_notes = buckets.get(b_key, [])
@@ -4345,9 +4476,9 @@ def render_dashboard_page(
         if b_key == "daily":
             sorted_buckets[b_key] = sorted(b_notes, key=lambda x: str(x["path"]), reverse=True)
         else:
-            sorted_buckets[b_key] = sorted(b_notes, key=_note_sort_key)
+            sorted_buckets[b_key] = b_notes  # op_list_notes already sorted them (note_sort_key)
 
-    tag_sorted_notes = sorted(notes, key=_note_sort_key) if active_tag else []
+    tag_sorted_notes = list(notes) if active_tag else []
     non_empty_bucket_keys = [k for k, _, _ in DASHBOARD["groups"] if sorted_buckets.get(k)]
     tree_groups_html: list[str] = []
     q_param_suffix = f"&q={urllib.parse.quote(q_clean)}" if q_clean else ""
@@ -4456,7 +4587,9 @@ def render_dashboard_page(
         active_topic_label = group_labels.get(active_bucket, "")
         if active_topic_label:
             active_topic_badge = f"<span class='badge topic-badge'>{html.escape(active_topic_label)}</span>"
-        pager_list = tag_sorted_notes if (active_tag and tag_sorted_notes) else sorted_buckets.get(active_bucket, [])
+        # Previous/Next stays inside the note's own folder, in that folder's study order.
+        active_folder = _note_folder(active_path_str)
+        pager_list = [n for n in all_vault_notes if _note_folder(str(n["path"])) == active_folder]
         if pager_list:
             idx = next((i for i, item in enumerate(pager_list) if str(item["path"]) == active_path_str), -1)
             prev_item = pager_list[idx - 1] if idx > 0 else None
@@ -4469,12 +4602,8 @@ def render_dashboard_page(
                     if prev_item
                     else '<span class="pager-spacer"></span>'
                 )
-                mid_href = (
-                    f"{scope_qs}&tag={urllib.parse.quote(active_tag)}"
-                    if active_tag
-                    else f"{scope_qs}&view=topics"
-                )
-                mid_lbl = f"All #{active_tag} ({idx + 1}/{len(pager_list)})" if active_tag else f"All topics ({idx + 1}/{len(pager_list)})"
+                mid_href = f"{scope_qs}&tag={urllib.parse.quote(active_tag)}" if active_tag else f"{scope_qs}&view=topics"
+                mid_lbl = f"{active_folder.rsplit('/', 1)[-1] or 'vault'} ({idx + 1}/{len(pager_list)})"
                 mid_html = f'<a class="pager-mid" href="{mid_href}">{html.escape(mid_lbl)}</a>'
                 next_html = (
                     f'<a class="pager-link pager-next" href="{scope_qs}&note={urllib.parse.quote(str(next_item["path"]))}{tag_param_suffix}">'
@@ -5077,7 +5206,7 @@ def build_openapi_schema(server_url: str) -> dict[str, object]:
         "openapi": "3.1.0",
         "info": {
             "title": "Vyn Unified Cross-Agent Memory & Obsidian Vault API",
-            "version": "1.3.0",
+            "version": "1.4.0",
             "description": (
                 "Complete shared memory and Obsidian vault API across ChatGPT, Claude, Hermes (and its profiles), "
                 f"and Antigravity. Every agent can read all scopes ({', '.join(READABLE_SCOPES)}). "
@@ -6509,7 +6638,7 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "name": "vyn-memory",
-                    "version": "1.3.0",
+                    "version": "1.4.0",
                     "actor": actor,
                     "writable_scopes": writable_scopes_for(actor),
                     "transport": "streamable-http",
@@ -7161,6 +7290,10 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
                     section=str(data.get("section") or ""),
                     order=order_val,
                 )
+                self.send_json(200, res)
+                return
+            if route == "/api/v1/order":
+                res = op_set_order(conn, effective_actor, path=str(data.get("path") or ""), order=data.get("order"))
                 self.send_json(200, res)
                 return
             if route == "/api/v1/move":

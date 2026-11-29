@@ -2095,7 +2095,7 @@ class TestVynMemory(unittest.TestCase):
             tag_filter="dsa",
         )
         self.assertIn("Back to #dsa (3 pages)", reader_page)
-        self.assertIn("All #dsa (2/3)", reader_page)
+        self.assertRegex(reader_page, r'class="pager-mid"[^>]*>shared \(\d+/\d+\)<')  # Prev/Next stays in the note's folder
         self.assertIn('class="pager-link pager-prev" href="/?scope=shared&note=shared/dsa-bitwise.md&tag=dsa"', reader_page)
         self.assertIn('class="pager-link pager-next" href="/?scope=shared&note=shared/dsa-queues.md&tag=dsa"', reader_page)
         self.assertIn('class="doc-tags-bar"', reader_page)
@@ -2132,6 +2132,52 @@ class TestVynMemory(unittest.TestCase):
         w("shared/x.md", "# X\n")
         with self.assertRaises(self.srv.MemoryPermissionError):  # claude cannot move into another agent's folder
             self.srv.op_move_note(self.conn, "claude", path="shared/x.md", new_path="agents/hermes/x.md")
+
+    def test_note_order_set_keep_frontmatter_pager_and_move(self) -> None:
+        srv, c = self.srv, self.conn
+        w = lambda path, body, **kw: srv.op_write_note(c, "claude", path=path, content=body, **kw)  # noqa: E731
+        listed = lambda scope: [n["path"].rsplit("/", 1)[-1] for n in srv.op_list_notes(c, scope)["notes"]]  # noqa: E731
+        w("projects/book/00-map.md", "# Map\n\n[[alpha]] [[beta]] [[gamma]]\n")
+        for name in ("alpha", "beta", "gamma"):
+            w(f"projects/book/{name}.md", f"# {name}\n")
+        # 1. set an order and list the folder: map (0) first, then by order, unordered (1000) last
+        srv.op_set_order(c, "claude", path="projects/book/gamma.md", order=10)
+        srv.op_set_order(c, "claude", path="projects/book/alpha.md", order=20)
+        self.assertEqual(listed("projects/book"), ["00-map.md", "gamma.md", "alpha.md", "beta.md"])
+        self.assertIn("# gamma", (self.vault_dir / "projects/book/gamma.md").read_text())  # body kept
+        # 2. update without order keeps it; the order parameter sets it
+        w("projects/book/alpha.md", "# alpha\n\nnew text\n")
+        w("projects/book/beta.md", "# beta\n", order=15)
+        self.assertEqual(listed("projects/book"), ["00-map.md", "gamma.md", "beta.md", "alpha.md"])
+        # 3. front matter sent inside content is merged, not left as a second block
+        w("projects/book/delta.md", "---\norder: 5\nsummary: d\n---\n# delta\n")
+        text = (self.vault_dir / "projects/book/delta.md").read_text()
+        self.assertEqual(text.count("---\n"), 2)
+        self.assertEqual(listed("projects/book")[1], "delta.md")
+        # 4. front matter edited by hand (Obsidian, CRLF) is picked up on reindex
+        (self.vault_dir / "projects/book/epsilon.md").write_bytes(b"---\r\ntitle: e\r\norder: 12\r\n---\r\n# e\r\n")
+        self.assertEqual(listed("projects/book")[3], "epsilon.md")
+        # 5. Previous/Next on the website follows the order and stays in the folder
+        w("projects/other/00-zzz.md", "# Other\n")
+        page = srv.render_dashboard_page(c, "owner", selected_note="projects/book/epsilon.md", scope_filter="projects", session_token="s1")
+        self.assertRegex(page, r'pager-prev" href="[^"]*note=projects/book/gamma\.md')
+        self.assertRegex(page, r'pager-next" href="[^"]*note=projects/book/beta\.md')
+        # 6. folders are never mixed: the map's book_order puts "later" before "book", whatever the note orders
+        w("projects/later/00-map.md", "---\nbook_order: 1\n---\n# Later\n")
+        w("projects/later/x.md", "# x\n", order=900)
+        srv.op_set_order(c, "claude", path="projects/book/00-map.md", order=0)
+        w("projects/book/00-map.md", "---\nbook_order: 2\n---\n# Map\n\n[[alpha]] [[beta]] [[gamma]]\n")
+        paths = [n["path"] for n in srv.op_list_notes(c, "projects")["notes"]]
+        self.assertLess(paths.index("projects/later/x.md"), paths.index("projects/book/gamma.md"))
+        # 7. a move keeps the order (also one that came from the file name) and rewrites links
+        srv.op_move_note(c, "claude", path="projects/book/alpha.md", new_path="projects/book/omega.md")
+        srv.op_move_note(c, "claude", path="projects/book/00-map.md", new_path="projects/book/contents.md")
+        self.assertEqual(listed("projects/book"), ["contents.md", "delta.md", "gamma.md", "epsilon.md", "beta.md", "omega.md"])
+        self.assertIn("[[omega]]", (self.vault_dir / "projects/book/contents.md").read_text())
+        # 8. every client gets the move and set-order tools
+        names = [t["name"] for t in srv.MCP_TOOLS]
+        self.assertIn("memory_move_note", names)
+        self.assertIn("memory_set_order", names)
 
     def test_cloudflare_security_hardening(self) -> None:
         # 1. Tag normalization caps length to <= 64 chars

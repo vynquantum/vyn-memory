@@ -257,7 +257,12 @@ def main() -> int:
     p_write.add_argument("--tags", default="", help="Comma-separated tags")
     p_write.add_argument("--mode", default="replace", choices=["replace", "append", "section"])
     p_write.add_argument("--section", default="")
+    p_write.add_argument("--order", type=int, default=None, help="Study position in its folder (00-* maps 0, notes 10, 20, 30…); omit to keep")
     p_write.add_argument("--content", default="", help="Note content (if omitted, reads stdin)")
+
+    p_order = sub.add_parser("set-order", help="Set a note's study position in its folder without rewriting it")
+    p_order.add_argument("path")
+    p_order.add_argument("order", type=int)
 
     p_move = sub.add_parser("move-note", help="Rename/move a note or document and update every [[link]] to it")
     p_move.add_argument("path")
@@ -340,9 +345,12 @@ def main() -> int:
                 "tags": tags,
                 "mode": args.mode,
                 "section": args.section,
+                **({"order": args.order} if args.order is not None else {}),
             },
             subagent=subagent,
         )
+    elif args.command == "set-order":
+        res = api_post("/api/v1/order", {"path": args.path, "order": args.order}, subagent=subagent)
     elif args.command == "move-note":
         res = api_post("/api/v1/move", {"path": args.path, "new_path": args.new_path}, subagent=subagent)
     elif args.command == "upload":
