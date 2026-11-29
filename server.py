@@ -1976,6 +1976,81 @@ def op_write_note(
         }
 
 
+_WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)((?:[|#][^\]]*)?)\]\]")
+
+
+def op_move_note(conn: sqlite3.Connection, actor: str, *, path: str, new_path: str) -> dict[str, object]:
+    """Rename/move a vault file and rewrite every [[wikilink]] (and ![[embed]]) that pointed at its old name.
+    The actor must be able to write both the old and the new scope. Notes elsewhere that link to it get only
+    the link target changed (aliases and #headings are kept), so their links keep working."""
+    with DB_LOCK:
+        sync_vault_notes(conn)
+        old_scope, old_rel = normalize_note_path(path, allow_binary_ext=True)
+        if not conn.execute("SELECT 1 FROM notes WHERE path = ?", (old_rel,)).fetchone():
+            raise MemoryError(f"Note {path!r} not found")
+        new_scope, new_rel = normalize_note_path(new_path, allow_binary_ext=True)
+        old_ext, new_ext = Path(old_rel).suffix.lower(), Path(new_rel).suffix.lower()
+        if old_ext != ".md" and new_ext == ".md" and not new_path.strip().lower().endswith(".md"):
+            new_rel = new_rel.removesuffix(".md") + old_ext  # a bare new name keeps the old extension
+            new_ext = old_ext
+        if new_ext != old_ext:
+            raise MemoryError(f"Renaming cannot change the file type ({old_ext} -> {new_ext})")
+        if new_rel == old_rel:
+            raise MemoryError("The new name is the same as the old one")
+        for s, rel in ((old_scope, old_rel), (new_scope, new_rel)):
+            check_write_permission(actor, s)
+            check_write_permission(actor, infer_vault_scope(rel))
+        src = assert_safe_vault_path(VAULT_DIR / old_rel)
+        dst = assert_safe_vault_path(VAULT_DIR / new_rel)
+        if os.path.lexists(dst):
+            raise MemoryError(f"{new_rel!r} already exists")
+        read_vault_file(old_rel)  # refuses symlinks and hard links
+        *src_dirs, src_leaf = src.relative_to(VAULT_DIR.resolve()).parts
+        *dst_dirs, dst_leaf = dst.relative_to(VAULT_DIR.resolve()).parts
+        sfd, dfd = _vault_dir_fd(src_dirs), _vault_dir_fd(dst_dirs, create=True)
+        try:
+            os.rename(src_leaf, dst_leaf, src_dir_fd=sfd, dst_dir_fd=dfd)
+        finally:
+            os.close(sfd)
+            os.close(dfd)
+        _VAULT_STAT_CACHE.pop(old_rel, None)
+
+        # Every way a link can name the file: full path, path without .md, file name, name without .md.
+        names = {old_rel.lower(): new_rel, Path(old_rel).name.lower(): Path(new_rel).name}
+        if old_ext == ".md":
+            names[old_rel[:-3].lower()] = new_rel[:-3]
+            names[Path(old_rel).stem.lower()] = Path(new_rel).stem
+        sources = {
+            str(r["source_path"])
+            for r in conn.execute(
+                f"SELECT DISTINCT source_path FROM note_links WHERE target_slug IN ({','.join('?' * len(names))})",
+                tuple(names),
+            ).fetchall()
+        }
+        if old_ext == ".md" and old_rel in sources:  # the note links to itself
+            sources = (sources - {old_rel}) | {new_rel}
+
+        def relink(m: re.Match) -> str:
+            target = m.group(1).strip()
+            new = names.get(target.removeprefix("memory/").lower())
+            return f"[[{new}{m.group(2)}]]" if new else m.group(0)
+
+        updated = []
+        for rel in sorted(s for s in sources if s.lower().endswith(".md")):
+            try:
+                text = read_vault_file(rel)[0].decode("utf-8")
+            except (MemoryError, OSError, UnicodeDecodeError):
+                continue
+            fixed = _WIKILINK_RE.sub(relink, text)
+            if fixed != text:
+                atomic_write_text(assert_safe_vault_path(VAULT_DIR / rel), fixed)
+                _VAULT_STAT_CACHE.pop(rel, None)
+                updated.append(rel)
+        sync_vault_notes(conn)
+        refresh_human_dashboards(conn)
+        return {"status": "moved", "actor": actor, "from": old_rel, "to": new_rel, "scope": new_scope, "links_updated_in": updated}
+
+
 def op_upload_document(
     conn: sqlite3.Connection,
     actor: str,
@@ -2843,6 +2918,24 @@ MCP_TOOLS = [
         },
     },
     {
+        "name": "memory_move_note",
+        "description": (
+            "Rename or move a vault note or document. Every [[wikilink]] / ![[embed]] in other notes that pointed "
+            "at the old name is rewritten to the new name (aliases and #headings kept). Needs write access to both "
+            "the old and the new location."
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        "inputSchema": {
+            "type": "object",
+            "required": ["path", "new_path"],
+            "properties": {
+                "path": {"type": "string", "description": "Current vault path, e.g. 'projects/<slug>/draft.md'."},
+                "new_path": {"type": "string", "description": "New vault path, e.g. 'projects/<slug>/final-plan.md'."},
+                "subagent": {"type": "string", "description": "Optional Hermes sub-agent identity.", "default": ""},
+            },
+        },
+    },
+    {
         "name": "memory_upload_document",
         "description": (
             "Upload and index a binary .pdf or .docx document (or .md/.txt file) into the Obsidian vault using Base64 content. "
@@ -2937,6 +3030,10 @@ def call_mcp_tool(conn: sqlite3.Connection, actor: str, name: str, arguments: di
             tags=tags,
             mode=str(args.get("mode") or "replace"),
             section=str(args.get("section") or ""),
+        )
+    if name == "memory_move_note":
+        return op_move_note(
+            conn, effective_actor, path=str(args.get("path") or ""), new_path=str(args.get("new_path") or "")
         )
     if name == "memory_upload_document":
         raw_tags = args.get("tags")
@@ -7061,6 +7158,12 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
                     mode=str(data.get("mode") or "replace"),
                     section=str(data.get("section") or ""),
                     order=order_val,
+                )
+                self.send_json(200, res)
+                return
+            if route == "/api/v1/move":
+                res = op_move_note(
+                    conn, effective_actor, path=str(data.get("path") or ""), new_path=str(data.get("new_path") or "")
                 )
                 self.send_json(200, res)
                 return

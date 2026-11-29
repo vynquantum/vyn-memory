@@ -67,6 +67,7 @@ M context <path-or-subject> --depth 1  # a note plus what links to it, with rela
 M remember --scope <scope> --category <category> --subject <slug> "<one self-contained statement>"
 M forget <fact-id> --reason "<why>"    # retire a wrong or outdated fact (kept in history)
 M write-note <path.md> --title "<title>" --summary "<one line>" --tags "a,b" --mode replace|append|section < note.md
+M move-note <old/path.md> <new/path.md>  # rename/move; every [[link]] to it is updated too
 M upload <file.pdf|.docx|.md> --scope <scope> --title "<title>"
 M list-notes [--scope <scope>]         # the whole index; large, prefer search
 ```

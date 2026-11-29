@@ -259,6 +259,10 @@ def main() -> int:
     p_write.add_argument("--section", default="")
     p_write.add_argument("--content", default="", help="Note content (if omitted, reads stdin)")
 
+    p_move = sub.add_parser("move-note", help="Rename/move a note or document and update every [[link]] to it")
+    p_move.add_argument("path")
+    p_move.add_argument("new_path")
+
     p_upload = sub.add_parser("upload", help="Upload and index a .pdf, .docx, or .md file into the Obsidian vault")
     p_upload.add_argument("file_path", help="Local path to .pdf, .docx, .md, or .txt file")
     p_upload.add_argument("--filename", default="", help="Optional target filename or vault path (defaults to basename)")
@@ -339,6 +343,8 @@ def main() -> int:
             },
             subagent=subagent,
         )
+    elif args.command == "move-note":
+        res = api_post("/api/v1/move", {"path": args.path, "new_path": args.new_path}, subagent=subagent)
     elif args.command == "upload":
         src = Path(args.file_path).expanduser().resolve()
         if not src.is_file():

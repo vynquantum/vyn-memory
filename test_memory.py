@@ -2112,6 +2112,27 @@ class TestVynMemory(unittest.TestCase):
         self.assertNotIn("Back to #dsa", mixed_page)
         self.assertNotIn("All #dsa", mixed_page)
 
+    def test_move_note_rewrites_links(self) -> None:
+        w = lambda path, body: self.srv.op_write_note(self.conn, "claude", path=path, content=body)  # noqa: E731
+        w("projects/alpha/draft.md", "# Draft\n\nSee [[draft#Top]] myself.\n")
+        w("shared/links.md", "# Links\n\n- [[projects/alpha/draft|the plan]]\n- [[draft]]\n- ![[Draft.md]]\n- [[drafty]]\n")
+        res = self.srv.op_move_note(self.conn, "claude", path="projects/alpha/draft.md", new_path="projects/beta/final-plan.md")
+        self.assertEqual(res["to"], "projects/beta/final-plan.md")
+        self.assertFalse((self.vault_dir / "projects/alpha/draft.md").exists())
+        links = (self.vault_dir / "shared/links.md").read_text()
+        self.assertIn("[[projects/beta/final-plan|the plan]]", links)
+        self.assertIn("- [[final-plan]]", links)
+        self.assertIn("![[final-plan.md]]", links)
+        self.assertIn("[[drafty]]", links)  # a different note's name is left alone
+        self.assertIn("[[final-plan#Top]]", (self.vault_dir / "projects/beta/final-plan.md").read_text())
+        backlinks = self.srv.op_read_note(self.conn, "projects/beta/final-plan.md")["backlinks"]
+        self.assertIn("shared/links.md", backlinks)
+        with self.assertRaises(self.srv.MemoryError):  # the target name is taken
+            self.srv.op_move_note(self.conn, "claude", path="shared/links.md", new_path="projects/beta/final-plan.md")
+        w("shared/x.md", "# X\n")
+        with self.assertRaises(self.srv.MemoryPermissionError):  # claude cannot move into another agent's folder
+            self.srv.op_move_note(self.conn, "claude", path="shared/x.md", new_path="agents/hermes/x.md")
+
     def test_cloudflare_security_hardening(self) -> None:
         # 1. Tag normalization caps length to <= 64 chars
         self.assertEqual(len(self.srv._normalize_tag("a" * 300)), 64)
