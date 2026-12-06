@@ -653,7 +653,7 @@ def ensure_schema_migrations(conn: sqlite3.Connection) -> None:
     if "sort_order" not in note_cols:
         conn.execute("ALTER TABLE notes ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 1000")
         conn.execute("UPDATE notes SET sha256 = ''")
-    if "book_order" not in {r["name"] for r in conn.execute("PRAGMA table_info(notes)").fetchall()}:
+    if "book_order" not in note_cols:
         conn.execute("ALTER TABLE notes ADD COLUMN book_order INTEGER")
         conn.execute("UPDATE notes SET sha256 = ''")  # re-read every note's front matter once
     link_cols = {r["name"] for r in conn.execute("PRAGMA table_info(note_links)").fetchall()}
@@ -3877,6 +3877,10 @@ BASE_THEME_CSS = """
       select option:hover { background: var(--panel); }
       select option:checked { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
     }
+    button:disabled, input:disabled, select:disabled { opacity: 0.55; cursor: not-allowed; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+    }
 """.replace("@@DARK@@", _DARK_VARS)
 
 
@@ -3965,7 +3969,8 @@ DASHBOARD_CSS = (
     * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
     ::selection { background: var(--accent-soft); color: var(--accent); }
     :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif; background: var(--bg); color: var(--text); line-height: 1.65; overflow-x: hidden; caret-color: var(--accent); }
+    html { overflow-x: clip; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif; background: var(--bg); color: var(--text); line-height: 1.65; overflow-x: clip; caret-color: var(--accent); }
     .skip-link { position: absolute; left: -9999px; top: 8px; z-index: 100; background: var(--accent); color: var(--accent-fg); padding: 8px 14px; border-radius: 6px; font-weight: 700; text-decoration: none; }
     .skip-link:focus-visible { left: 12px; }
     .app-shell { min-height: 100vh; background: var(--bg); color: var(--text); width: 100%; max-width: 100vw; overflow-x: clip; }
@@ -4152,7 +4157,7 @@ DASHBOARD_CSS = (
     .confirm-trigger::-webkit-details-marker { display: none; }
     .confirm-trigger:hover { color: var(--red); border-color: var(--red); background: var(--red-bg); }
     .confirm-pop { position: absolute; right: 0; top: calc(100% + 4px); z-index: 40; width: 175px; padding: 8px; border-radius: 8px; background: var(--canvas); border: 1px solid var(--border-strong); box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 6px; }
-    .danger-btn { background: var(--red); color: #ffffff; border: none; border-radius: 5px; padding: 6px 10px; min-height: 30px; font-size: 0.76rem; font-weight: 700; cursor: pointer; }
+    .danger-btn { background: var(--red-bg); color: var(--red); border: 1px solid var(--border-strong); border-radius: 5px; padding: 6px 10px; min-height: 30px; font-size: 0.76rem; font-weight: 700; cursor: pointer; }
     .fact-subject { font-weight: 700; color: var(--text); text-transform: capitalize; }
     .fact-text { margin-top: 6px; color: var(--text-body); line-height: 1.48; }
     .fact-reason { margin-top: 4px; font-size: 0.76rem; color: var(--muted); }
@@ -6011,7 +6016,8 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
         if getattr(self, "command", "GET") != "HEAD":
             self.wfile.write(body)
 
-    def _extract_cookie_tokens(self) -> list[str]:
+    def _all_cookie_values(self, *names: str) -> list[str]:
+        """All distinct non-empty cookie values for names, ordered by name priority."""
         raw_headers = self.headers.get_all("Cookie") if hasattr(self.headers, "get_all") else None
         if not raw_headers:
             single = self.headers.get("Cookie", "")
@@ -6019,58 +6025,46 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
         if not raw_headers:
             return []
 
-        host_tokens: list[str] = []
-        plain_tokens: list[str] = []
+        buckets: dict[str, list[str]] = {n: [] for n in names}
         for raw_cookie in raw_headers:
+            found_any = False
             for part in raw_cookie.split(";"):
-                if "=" not in part:
+                k, sep, v = part.partition("=")
+                if not sep:
                     continue
-                k, v = part.split("=", 1)
                 k = k.strip()
-                v = urllib.parse.unquote(v.strip().strip('"'))
-                if not v:
+                if k not in buckets:
                     continue
-                if k == "__Host-vyn_memory_token" and v not in host_tokens:
-                    host_tokens.append(v)
-                elif k == "vyn_memory_token" and v not in plain_tokens:
-                    plain_tokens.append(v)
-            if not host_tokens and not plain_tokens:
+                val = urllib.parse.unquote(v.strip().strip('"'))
+                if val:
+                    found_any = True
+                    if val not in buckets[k]:
+                        buckets[k].append(val)
+            if not found_any:
                 try:
                     c = SimpleCookie()
                     c.load(raw_cookie)
-                    if "__Host-vyn_memory_token" in c:
-                        val = urllib.parse.unquote(c["__Host-vyn_memory_token"].value.strip())
-                        if val and val not in host_tokens:
-                            host_tokens.append(val)
-                    if "vyn_memory_token" in c:
-                        val = urllib.parse.unquote(c["vyn_memory_token"].value.strip())
-                        if val and val not in plain_tokens:
-                            plain_tokens.append(val)
+                    for name in names:
+                        if name in c:
+                            val = urllib.parse.unquote(c[name].value.strip())
+                            if val and val not in buckets[name]:
+                                buckets[name].append(val)
                 except Exception:
                     pass
-        return host_tokens + [t for t in plain_tokens if t not in host_tokens]
+        ordered: list[str] = []
+        for name in names:
+            for val in buckets[name]:
+                if val not in ordered:
+                    ordered.append(val)
+        return ordered
+
+    def _extract_cookie_tokens(self) -> list[str]:
+        return self._all_cookie_values("__Host-vyn_memory_token", "vyn_memory_token")
 
     def _cookie_value(self, *names: str) -> str:
         """The first non-empty value of these cookies, in the order named."""
-        raw_headers = self.headers.get_all("Cookie") if hasattr(self.headers, "get_all") else None
-        if not raw_headers:
-            single = self.headers.get("Cookie", "")
-            raw_headers = [single] if single else []
-        for raw_cookie in raw_headers:
-            for name in names:
-                for part in raw_cookie.split(";"):
-                    k, sep, v = part.partition("=")
-                    if sep and k.strip() == name and (val := urllib.parse.unquote(v.strip().strip('"'))):
-                        return val
-            try:
-                c = SimpleCookie()
-                c.load(raw_cookie)
-                for name in names:
-                    if name in c and (val := urllib.parse.unquote(c[name].value)):
-                        return val
-            except Exception:
-                pass
-        return ""
+        vals = self._all_cookie_values(*names)
+        return vals[0] if vals else ""
 
     def _extract_state_cookie(self) -> str:
         return self._cookie_value("__Host-vyn_memory_state", "vyn_memory_state")
@@ -6241,6 +6235,22 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
         self.send_json(200, {"ok": True})
 
     def do_DELETE(self) -> None:
+        if self._maybe_redirect_to_https():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path != "/mcp":
+            self.send_json(405, {"error": "Method not allowed"})
+            return
+        conn: sqlite3.Connection = self.server.db  # type: ignore[attr-defined]
+        ip = self.client_ip()
+        if _is_rate_limited(ip):
+            self.send_json(429, {"error": "Too many failed authentication attempts; try again in 5 minutes."})
+            return
+        if not self.authenticate(conn):
+            _record_auth_failure(ip)
+            self.send_json(401, {"error": "Unauthorized"})
+            return
+        _clear_auth_failures(ip)
         self.send_json(200, {"ok": True})
 
     def do_HEAD(self) -> None:
@@ -7017,22 +7027,27 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
                 _prune_oauth_tables(conn)
                 row = conn.execute("SELECT * FROM oauth_codes WHERE code_hash = ?", (code_hash,)).fetchone()
                 if not row or row["expires_at"] < time.time() or not oauth_parent_valid(str(row["parent"]), str(row["actor"])):
+                    _record_auth_failure(ip)
                     self.send_json(400, {"error": "invalid_grant"})
                     return
                 conn.execute("DELETE FROM oauth_codes WHERE code_hash = ?", (code_hash,))
                 conn.commit()
                 if not row["code_challenge"]:
+                    _record_auth_failure(ip)
                     self.send_json(400, {"error": "invalid_grant", "error_description": "PKCE challenge required"})
                     return
-                if req_client_id and row["client_id"] and req_client_id != row["client_id"]:
+                if row["client_id"] and req_client_id != row["client_id"]:
+                    _record_auth_failure(ip)
                     self.send_json(400, {"error": "invalid_grant", "error_description": "client_id mismatch"})
                     return
-                if req_redirect_uri and row["redirect_uri"] and req_redirect_uri != row["redirect_uri"]:
+                if row["redirect_uri"] and req_redirect_uri != row["redirect_uri"]:
+                    _record_auth_failure(ip)
                     self.send_json(400, {"error": "invalid_grant", "error_description": "redirect_uri mismatch"})
                     return
                 digest = hashlib.sha256(verifier.encode("ascii")).digest()
                 computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
                 if not hmac.compare_digest(computed, str(row["code_challenge"])):
+                    _record_auth_failure(ip)
                     self.send_json(400, {"error": "invalid_grant", "error_description": "PKCE mismatch"})
                     return
                 access_token = secrets.token_urlsafe(32)

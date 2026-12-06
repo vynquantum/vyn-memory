@@ -119,11 +119,6 @@ def resolve_token_and_mode() -> tuple[str, bool]:
     raise ValueError("No MEMORY_*_TOKEN found in environment or ~/.config/vyn-memory.env (run 'memory.py login <url>')")
 
 
-def resolve_token() -> str:
-    tok, _ = resolve_token_and_mode()
-    return tok
-
-
 def _send(path: str, data: bytes | None = None, subagent: str = "", auth: bool = True, base_url: str = "") -> dict[str, object]:
     hub_url = _validate_hub_url(base_url or DEFAULT_URL)
     headers = {"User-Agent": "vyn-memory-cli/1", "Content-Type": "application/json; charset=utf-8"}

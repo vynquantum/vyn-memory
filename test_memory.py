@@ -408,6 +408,8 @@ class TestVynMemory(unittest.TestCase):
                 "grant_type": "authorization_code",
                 "code": code,
                 "code_verifier": verifier,
+                "client_id": "claude-web",
+                "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
             }).encode()
             tok_req = urllib.request.Request(f"{base}/oauth/token", data=token_form, method="POST")
             with urllib.request.urlopen(tok_req) as resp:
@@ -994,6 +996,7 @@ class TestVynMemory(unittest.TestCase):
                     "code": oauth_code,
                     "code_verifier": verifier,
                     "client_id": "chatgpt-web",
+                    "redirect_uri": "https://chatgpt.com/connector_platform_oauth_redirect",
                 }).encode(),
                 method="POST",
             )
