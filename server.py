@@ -21,6 +21,7 @@ import base64
 from collections import Counter
 import contextvars
 import functools
+import gzip
 import hashlib
 import hmac
 import html
@@ -49,6 +50,12 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_ALLOWED_THEME_KEYS = frozenset({
+    "accent", "accent_fg", "accent_soft", "accent_border",
+    "accent_dark", "accent_fg_dark", "accent_soft_dark", "accent_border_dark",
+})
+
 
 def _load_settings() -> dict:
     path = os.environ.get("MEMORY_SETTINGS", "").strip()
@@ -70,6 +77,13 @@ def _load_settings() -> dict:
                 raise ValueError(f"MEMORY_SETTINGS.hermes.{k} must be a list of strings")
         if "aliases" in h and not isinstance(h["aliases"], dict):
             raise ValueError("MEMORY_SETTINGS.hermes.aliases must be an object")
+    if "dashboard" in raw and "theme" in raw["dashboard"]:
+        th = raw["dashboard"]["theme"]
+        if not isinstance(th, dict):
+            raise ValueError("MEMORY_SETTINGS.dashboard.theme must be an object")
+        for tk, tv in th.items():
+            if tk not in _ALLOWED_THEME_KEYS or not isinstance(tv, str) or not _HEX_COLOR_RE.match(tv.strip()):
+                raise ValueError(f"MEMORY_SETTINGS.dashboard.theme.{tk} must be a #RRGGBB hex color")
     return raw
 
 
@@ -105,7 +119,7 @@ NESTED_SCOPES: tuple[str, ...] = tuple(SETTINGS.get("nested_scopes", []))
 READABLE_SCOPES: list[str] = ["shared", *(f"{a}/*" for a in AREAS), "agents/*", "daily", "inbox"]
 # Shorthand -> scope prefix rewrites, e.g. {"acme": "career/company/acme"}; longest key wins.
 SCOPE_ALIASES: dict[str, str] = {k.lower(): v.lower() for k, v in SETTINGS.get("scope_aliases", {}).items()}
-SKIP_VAULT_TOP_DIRS = {".obsidian", ".sync", ".git", "personal", "templates", "memory"}
+SKIP_VAULT_TOP_DIRS = {".obsidian", ".sync", ".git", ".trash", "personal", "templates", "memory"}
 SKIP_VAULT_ROOT_FILES = {"Home.md", "README.md", "AGENTS.md", "INDEX.md", "00-AI-Memory-Snapshot.md"}
 SKIP_VAULT_GENERATED_FILES = {"shared/00-AI-Memory-Snapshot.md", "shared/00-Memory-Index.md"}
 
@@ -2149,6 +2163,69 @@ def op_move_note(conn: sqlite3.Connection, actor: str, *, path: str, new_path: s
         return {"status": "moved", "actor": actor, "from": old_rel, "to": new_rel, "scope": new_scope, "links_updated_in": updated}
 
 
+def op_archive_note(conn: sqlite3.Connection, actor: str, *, path: str, reason: str = "") -> dict[str, object]:
+    """Safely archive a vault note/document into .trash/YYYY-MM-DD/<path> instead of permanent deletion.
+    Requires write permission to the note's scope, refuses symlinks/hard links, removes the note from
+    the search index, and reports any other notes that still [[link]] to it."""
+    with DB_LOCK:
+        sync_vault_notes(conn)
+        scope, rel = normalize_note_path(path, allow_binary_ext=True)
+        check_write_permission(actor, scope)
+        check_write_permission(actor, infer_vault_scope(rel))
+        row = conn.execute("SELECT path FROM notes WHERE path = ?", (rel,)).fetchone()
+        if not row:
+            raise MemoryError(f"Note {path!r} not found")
+        src = assert_safe_vault_path(VAULT_DIR / rel)
+        read_vault_file(rel)  # refuses symlinks and hard links
+
+        ext = Path(rel).suffix.lower()
+        names = {rel.lower(), Path(rel).name.lower()}
+        if ext == ".md":
+            names.add(rel[:-3].lower())
+            names.add(Path(rel).stem.lower())
+        broken_backlinks = sorted(
+            str(r["source_path"])
+            for r in conn.execute(
+                f"SELECT DISTINCT source_path FROM note_links WHERE source_path != ? AND target_slug IN ({','.join('?' * len(names))})",
+                (rel, *names),
+            ).fetchall()
+        )
+
+        day_bucket = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+        *src_dirs, src_leaf = src.relative_to(VAULT_DIR.resolve()).parts
+        trash_dirs = [".trash", day_bucket, *src_dirs]
+        sfd, dfd = _vault_dir_fd(src_dirs), _vault_dir_fd(trash_dirs, create=True)
+        try:
+            dst_leaf = src_leaf
+            stem, suffix = Path(src_leaf).stem, Path(src_leaf).suffix
+            n = 2
+            while True:
+                try:
+                    os.stat(dst_leaf, dir_fd=dfd, follow_symlinks=False)
+                    dst_leaf = f"{stem}-{n}{suffix}"
+                    n += 1
+                except FileNotFoundError:
+                    break
+            os.rename(src_leaf, dst_leaf, src_dir_fd=sfd, dst_dir_fd=dfd)
+        finally:
+            os.close(sfd)
+            os.close(dfd)
+
+        _VAULT_STAT_CACHE.pop(rel, None)
+        sync_vault_notes(conn)
+        refresh_human_dashboards(conn)
+        trash_rel = "/".join([*trash_dirs, dst_leaf])
+        return {
+            "status": "archived",
+            "actor": actor,
+            "path": rel,
+            "scope": scope,
+            "archived_to": trash_rel,
+            "reason": (reason or "").strip(),
+            "broken_backlinks": broken_backlinks,
+        }
+
+
 def op_upload_document(
     conn: sqlite3.Connection,
     actor: str,
@@ -2579,6 +2656,106 @@ def op_list_tags(conn: sqlite3.Connection, scope: str = "") -> dict[str, object]
     return {"scope": scope, "count": len(items), "tags": items}
 
 
+def op_recent_notes(conn: sqlite3.Connection, *, scope: str = "", limit: int = 20) -> dict[str, object]:
+    """Return the most recently updated notes/documents across the vault or within a scope."""
+    with DB_LOCK:
+        sync_vault_notes(conn)
+        cap = max(1, min(int(limit or 20), 100))
+        norm_scope = normalize_scope(scope) if (scope or "").strip() else ""
+        sql = "SELECT path, scope, title, summary, tags, updated_by, updated_at FROM notes WHERE 1=1"
+        params: list[object] = []
+        where, args = _scope_sql("scope", norm_scope)
+        sql += where
+        params.extend(args)
+        sql += " ORDER BY updated_at DESC, path ASC LIMIT ?"
+        params.append(cap)
+        rows = conn.execute(sql, params).fetchall()
+    return {
+        "scope": norm_scope or "all",
+        "count": len(rows),
+        "notes": [
+            {
+                "path": r["path"],
+                "scope": r["scope"],
+                "title": r["title"],
+                "summary": r["summary"],
+                "tags": json.loads(r["tags"] or "[]"),
+                "updated_by": r["updated_by"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ],
+    }
+
+
+def op_check_links(conn: sqlite3.Connection, *, scope: str = "", limit: int = 50) -> dict[str, object]:
+    """Vault hygiene audit: find unresolved [[wikilinks]], orphan notes (0 incoming and 0 outgoing links),
+    and active/retired fact counts."""
+    with DB_LOCK:
+        sync_vault_notes(conn)
+        cap = max(1, min(int(limit or 50), 200))
+        norm_scope = normalize_scope(scope) if (scope or "").strip() else ""
+        all_notes = conn.execute("SELECT path, scope, title FROM notes").fetchall()
+        all_links = conn.execute("SELECT source_path, target_slug, relation_type FROM note_links").fetchall()
+        active_facts = int(conn.execute("SELECT COUNT(*) FROM facts WHERE status = 'active'").fetchone()[0])
+        retired_facts = int(conn.execute("SELECT COUNT(*) FROM facts WHERE status != 'active'").fetchone()[0])
+        dup_subjects = [
+            {"scope": r[0], "subject": r[1], "count": int(r[2])}
+            for r in conn.execute(
+                "SELECT scope, subject, COUNT(*) FROM facts WHERE status = 'active' AND subject != '' GROUP BY scope, subject HAVING COUNT(*) > 1"
+            ).fetchall()
+        ]
+
+    # Map every valid target alias (full path, path w/o .md, filename, stem, lowercase title) -> set of note paths
+    target_map: dict[str, set[str]] = {}
+    scope_paths: set[str] = set()
+    for r in all_notes:
+        p = str(r["path"])
+        sc = str(r["scope"])
+        if not norm_scope or sc == norm_scope or sc.startswith(norm_scope + "/"):
+            scope_paths.add(p)
+        p_low = p.lower()
+        keys = {p_low, Path(p).name.lower(), p_low.removesuffix(".md"), Path(p).stem.lower()}
+        t_low = str(r["title"] or "").strip().lower()
+        if t_low:
+            keys.add(t_low)
+        for k in keys:
+            target_map.setdefault(k, set()).add(p)
+
+    has_outgoing: set[str] = set()
+    has_incoming: set[str] = set()
+    broken: list[dict[str, str]] = []
+    for r in all_links:
+        src = str(r["source_path"])
+        slug = str(r["target_slug"]).strip().lower()
+        rel_type = str(r["relation_type"] or "links_to")
+        slug_clean = slug.removesuffix(".md")
+        matched = target_map.get(slug) or target_map.get(slug_clean) or target_map.get(Path(slug_clean).name)
+        if matched:
+            has_outgoing.add(src)
+            for dst in matched:
+                if dst != src:
+                    has_incoming.add(dst)
+        elif src in scope_paths:
+            broken.append({"source_path": src, "target_slug": slug, "relation_type": rel_type})
+
+    orphans = sorted(p for p in scope_paths if p not in has_outgoing and p not in has_incoming)
+    return {
+        "scope": norm_scope or "all",
+        "notes_checked": len(scope_paths),
+        "total_links": len(all_links),
+        "broken_links_total": len(broken),
+        "broken_links": broken[:cap],
+        "orphan_notes_total": len(orphans),
+        "orphan_notes": orphans[:cap],
+        "facts": {
+            "active": active_facts,
+            "retired": retired_facts,
+            "duplicate_active_subjects": dup_subjects,
+        },
+    }
+
+
 def _query_recent_facts(
     conn: sqlite3.Connection,
     *,
@@ -2623,10 +2800,12 @@ def op_search(
     include_history: bool = False,
     validity: str = "",
     limit: int = 15,
+    offset: int = 0,
 ) -> dict[str, object]:
     with DB_LOCK:
         sync_vault_notes(conn)
         cap = max(1, min(int(limit or 15), 50))
+        off = max(0, min(int(offset or 0), 10_000))
         norm_scope = normalize_scope(scope) if (scope or "").strip() else ""
         fts_q = fts_query_tokens(query)
         val_mode = (validity or ("all" if include_history else "valid")).strip().lower()
@@ -2669,9 +2848,9 @@ def op_search(
                 "SELECT n.path, n.scope, n.title, n.summary, n.tags, n.updated_by, n.updated_at, "
                 "snippet(notes_fts, 5, '[', ']', ' … ', 24) AS snippet "
                 + sql_notes_where
-                + " ORDER BY bm25(notes_fts) LIMIT ?"
+                + " ORDER BY bm25(notes_fts) LIMIT ? OFFSET ?"
             )
-            note_rows = conn.execute(sql_notes, [*params_n, cap]).fetchall()
+            note_rows = conn.execute(sql_notes, [*params_n, cap, off]).fetchall()
         else:
             sql_facts = "SELECT * FROM facts WHERE 1=1"
             params_f = []
@@ -2698,9 +2877,9 @@ def op_search(
             sql_notes = (
                 "SELECT path, scope, title, summary, tags, updated_by, updated_at, substr(body, 1, 240) AS snippet "
                 + sql_notes_where
-                + " ORDER BY updated_at DESC LIMIT ?"
+                + " ORDER BY updated_at DESC LIMIT ? OFFSET ?"
             )
-            note_rows = conn.execute(sql_notes, [*params_n, cap]).fetchall()
+            note_rows = conn.execute(sql_notes, [*params_n, cap, off]).fetchall()
 
         sql_obs = """
             SELECT o.source_path, n.scope, o.category, o.observation, o.tags, o.line_num
@@ -2727,6 +2906,9 @@ def op_search(
             "scope_filter": norm_scope or "all",
             "validity_filter": val_mode,
             "notes_total": notes_total,
+            "limit": cap,
+            "offset": off,
+            "has_more": (off + len(note_rows)) < notes_total,
             "facts": [serialize_fact(r) for r in fact_rows],
             "observations": [
                 {
@@ -2876,6 +3058,7 @@ MCP_TOOLS = [
                 "validity": {"type": "string", "enum": ["valid", "invalid", "all"], "description": "Filter facts by temporal validity: 'valid' (default, active only), 'invalid' (superseded/invalidated only), or 'all'.", "default": "valid"},
                 "include_history": {"type": "boolean", "description": "Alias for validity='all' (include superseded and invalidated facts).", "default": False},
                 "limit": {"type": "integer", "description": "Max results (1-50).", "default": 15},
+                "offset": {"type": "integer", "description": "Skip this many matching notes for pagination (0-10000).", "default": 0},
             },
         },
     },
@@ -3088,6 +3271,62 @@ MCP_TOOLS = [
             },
         },
     },
+    {
+        "name": "memory_list_tags",
+        "description": "List all tags/labels used across vault notes (or within one scope) with note counts.",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "description": "Optional scope or prefix filter (e.g. 'projects/<slug>').", "default": ""},
+            },
+        },
+    },
+    {
+        "name": "memory_recent",
+        "description": "List the most recently updated notes across the vault or within a scope.",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "description": "Optional scope or prefix filter.", "default": ""},
+                "limit": {"type": "integer", "description": "Max recent notes (1-100).", "default": 20},
+            },
+        },
+    },
+    {
+        "name": "memory_check_links",
+        "description": (
+            "Run a vault hygiene check: list unresolved [[wikilinks]], orphan notes (0 incoming and 0 outgoing links), "
+            "and active/retired fact counts."
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "description": "Optional scope or prefix filter.", "default": ""},
+                "limit": {"type": "integer", "description": "Max items per list (1-200).", "default": 50},
+            },
+        },
+    },
+    {
+        "name": "memory_archive_note",
+        "description": (
+            "Safely archive an obsolete vault note or document into .trash/YYYY-MM-DD/<path> instead of permanent deletion. "
+            "Removes it from the search index and reports any other notes whose [[wikilinks]] still point to it. "
+            "Requires write access to the note's scope."
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        "inputSchema": {
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string", "description": "Vault path to archive, e.g. 'projects/<slug>/old-draft.md'."},
+                "reason": {"type": "string", "description": "Optional brief reason for archiving.", "default": ""},
+                "subagent": {"type": "string", "description": "Optional Hermes sub-agent identity.", "default": ""},
+            },
+        },
+    },
 ]
 
 
@@ -3110,6 +3349,7 @@ def call_mcp_tool(conn: sqlite3.Connection, actor: str, name: str, arguments: di
             include_history=bool(args.get("include_history", False)),
             validity=str(args.get("validity") or ""),
             limit=_safe_int(args.get("limit"), "limit", default=15),
+            offset=_safe_int(args.get("offset"), "offset", default=0),
         )
     if name == "memory_check_facts":
         return op_check_facts(
@@ -3129,6 +3369,27 @@ def call_mcp_tool(conn: sqlite3.Connection, actor: str, name: str, arguments: di
         return op_read_note(conn, str(args.get("path") or ""))
     if name == "memory_list_notes":
         return op_list_notes(conn, str(args.get("scope") or ""))
+    if name == "memory_list_tags":
+        return op_list_tags(conn, str(args.get("scope") or ""))
+    if name == "memory_recent":
+        return op_recent_notes(
+            conn,
+            scope=str(args.get("scope") or ""),
+            limit=_safe_int(args.get("limit"), "limit", default=20),
+        )
+    if name == "memory_check_links":
+        return op_check_links(
+            conn,
+            scope=str(args.get("scope") or ""),
+            limit=_safe_int(args.get("limit"), "limit", default=50),
+        )
+    if name == "memory_archive_note":
+        return op_archive_note(
+            conn,
+            effective_actor,
+            path=str(args.get("path") or ""),
+            reason=str(args.get("reason") or ""),
+        )
     if name == "memory_remember_fact":
         return op_remember_fact(
             conn,
@@ -3209,7 +3470,7 @@ def handle_jsonrpc_message(conn: sqlite3.Connection, actor: str, msg: dict[str, 
                 },
                 "serverInfo": {
                     "name": "vyn-memory",
-                    "version": "1.4.0",
+                    "version": "1.5.0",
                 },
                 "instructions": (
                     f"Authenticated as '{actor}'. You have complete read access across the unified Obsidian vault "
@@ -3597,7 +3858,18 @@ def render_markdown_html(md_text: str, prefix: str = "") -> str:
             if not in_ul:
                 in_ul = True
                 out.append("<ul>")
-            out.append(f"<li>{inline_fmt(stripped[2:])}</li>")
+            item_raw = stripped[2:]
+            task_m = re.match(r"^\[([ xX])\]\s+(.*)$", item_raw)
+            if task_m:
+                done = task_m.group(1).lower() == "x"
+                cls = "task-item task-done" if done else "task-item task-todo"
+                mark = "✓" if done else ""
+                out.append(
+                    f'<li class="{cls}"><span class="task-box" aria-hidden="true">{mark}</span>'
+                    f'<span class="task-label">{inline_fmt(task_m.group(2))}</span></li>'
+                )
+            else:
+                out.append(f"<li>{inline_fmt(item_raw)}</li>")
             continue
         ol_match = re.match(r"^(\d+)[.)]\s+(.*)$", stripped)
         if ol_match:
@@ -3810,11 +4082,17 @@ _DARK_VARS = """      --bg: #0b0a0f;
       --pre-fg: #f5f2eb;
       --quote-bg: #1a1713;
       --shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+      --picker-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+      --code-lang-bg: rgba(255, 255, 255, 0.06);
+      --code-lang-fg: #ddd9ce;
+      --code-lang-border: rgba(255, 255, 255, 0.08);
       color-scheme: dark;
 """
 
 BASE_THEME_CSS = """
     :root {
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       --bg: #f4f4f5;
       --canvas: #ffffff;
       --panel: #ececef;
@@ -3849,11 +4127,17 @@ BASE_THEME_CSS = """
       --pre-fg: #f5f2eb;
       --quote-bg: #f8f5ee;
       --shadow: 0 2px 8px rgba(20, 19, 24, 0.06);
+      --picker-shadow: 0 10px 30px rgba(20, 19, 24, 0.16);
+      --code-lang-bg: rgba(255, 255, 255, 0.06);
+      --code-lang-fg: #ddd9ce;
+      --code-lang-border: rgba(255, 255, 255, 0.08);
       color-scheme: light;
     }
-    html[data-theme="dark"] {
-@@DARK@@    }
-    @media (prefers-color-scheme: dark) {
+    @media screen {
+      html[data-theme="dark"] {
+@@DARK@@      }
+    }
+    @media screen and (prefers-color-scheme: dark) {
       html[data-theme="auto"] {
 @@DARK@@      }
     }
@@ -3868,7 +4152,7 @@ BASE_THEME_CSS = """
       select::picker(select) {
         margin-top: 4px; padding: 6px 0; border-radius: 12px;
         border: 1px solid var(--border-strong); background: var(--canvas); color: var(--text);
-        box-shadow: 0 10px 30px rgba(15, 23, 42, 0.18);
+        box-shadow: var(--picker-shadow);
       }
       select option {
         padding: 9px 14px; min-height: 40px; display: flex; align-items: center; gap: 8px;
@@ -3882,6 +4166,34 @@ BASE_THEME_CSS = """
       *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
     }
 """.replace("@@DARK@@", _DARK_VARS)
+
+
+def _theme_overrides_css(theme_cfg: object) -> str:
+    """Build optional Light/Dark accent CSS overrides from validated settings.dashboard.theme."""
+    if not isinstance(theme_cfg, dict) or not theme_cfg:
+        return ""
+    light_map = {"accent": "--accent", "accent_fg": "--accent-fg", "accent_soft": "--accent-soft", "accent_border": "--accent-border"}
+    dark_map = {"accent_dark": "--accent", "accent_fg_dark": "--accent-fg", "accent_soft_dark": "--accent-soft", "accent_border_dark": "--accent-border"}
+    light_rules = "".join(
+        f"      {css_var}: {str(theme_cfg[k]).strip()};\n"
+        for k, css_var in light_map.items()
+        if isinstance(theme_cfg.get(k), str) and _HEX_COLOR_RE.match(str(theme_cfg[k]).strip())
+    )
+    dark_rules = "".join(
+        f"      {css_var}: {str(theme_cfg[k]).strip()};\n"
+        for k, css_var in dark_map.items()
+        if isinstance(theme_cfg.get(k), str) and _HEX_COLOR_RE.match(str(theme_cfg[k]).strip())
+    )
+    parts: list[str] = []
+    if light_rules:
+        parts.append(f"    :root {{\n{light_rules}    }}\n")
+    if dark_rules:
+        parts.append(f'    @media screen {{\n      html[data-theme="dark"] {{\n{dark_rules}      }}\n    }}\n')
+        parts.append(f'    @media screen and (prefers-color-scheme: dark) {{\n      html[data-theme="auto"] {{\n{dark_rules}      }}\n    }}\n')
+    return "".join(parts)
+
+
+BASE_THEME_CSS += _theme_overrides_css(DASHBOARD.get("theme"))
 
 
 @functools.lru_cache(maxsize=4096)  # pure; a page calls it 2-4 times per note
@@ -3970,7 +4282,7 @@ DASHBOARD_CSS = (
     ::selection { background: var(--accent-soft); color: var(--accent); }
     :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     html { overflow-x: clip; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif; background: var(--bg); color: var(--text); line-height: 1.65; overflow-x: clip; caret-color: var(--accent); }
+    body { margin: 0; font-family: var(--font-sans); background: var(--bg); color: var(--text); line-height: 1.65; overflow-x: clip; caret-color: var(--accent); }
     .skip-link { position: absolute; left: -9999px; top: 8px; z-index: 100; background: var(--accent); color: var(--accent-fg); padding: 8px 14px; border-radius: 6px; font-weight: 700; text-decoration: none; }
     .skip-link:focus-visible { left: 12px; }
     .app-shell { min-height: 100vh; background: var(--bg); color: var(--text); width: 100%; max-width: 100vw; overflow-x: clip; }
@@ -4012,7 +4324,7 @@ DASHBOARD_CSS = (
     .mobile-tabs { display: none; }
     .layout { display: grid; grid-template-columns: 288px minmax(0, 1fr) 280px; width: 100%; min-height: calc(100vh - var(--header-h)); align-items: start; }
     .sidebar { padding: 14px 12px 28px 14px; border-right: 1px solid var(--border); background: var(--bg); height: calc(100vh - var(--header-h)); overflow-y: auto; position: sticky; top: var(--header-h); text-align: left; }
-    .sidebar-section-label { font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); padding: 2px 6px 6px; text-align: left; }
+    .sidebar-section-label { font-size: 0.78rem; font-weight: 650; color: var(--muted); padding: 2px 6px 6px; text-align: left; }
     .scope-strip { display: flex; flex-direction: column; gap: 2px; margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
     .folder-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; text-decoration: none; color: var(--text-body); padding: 6px 8px; min-height: 32px; border-radius: 6px; font-size: 0.82rem; font-weight: 500; border: 1px solid transparent; transition: background-color 0.15s ease, color 0.15s ease; min-width: 0; }
     .folder-row-left { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
@@ -4049,6 +4361,12 @@ DASHBOARD_CSS = (
     .search-banner a { color: var(--accent); font-weight: 600; text-decoration: none; padding: 2px 4px; }
     .search-banner a:hover { text-decoration: underline; }
     .search-header, .topics-header { margin-bottom: 22px; padding-bottom: 14px; border-bottom: 1px solid var(--border); }
+    .search-meta-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; margin: 0 0 12px; }
+    .search-meta-bar .muted { margin: 0; max-width: none; }
+    .search-meta-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 0.8rem; }
+    .page-pill { display: inline-flex; align-items: center; min-height: 28px; padding: 3px 10px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--canvas); color: var(--accent); text-decoration: none; font-weight: 600; font-size: 0.79rem; font-variant-numeric: tabular-nums; }
+    .page-pill:hover { border-color: var(--accent); background: var(--accent-soft); }
+    .page-pill-state { font-size: 0.78rem; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; }
     .filter-chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
     .filter-chip { min-height: 30px; padding: 4px 11px; font-size: 0.79rem; color: var(--text-body); background: var(--canvas); }
     .mobile-search-facts { display: none; margin-bottom: 18px; background: var(--canvas); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; }
@@ -4057,7 +4375,7 @@ DASHBOARD_CSS = (
     .mobile-search-facts summary::after { content: "▸"; color: var(--muted); font-size: 0.85rem; }
     .mobile-search-facts[open] summary::after { content: "▾"; color: var(--accent); }
     .mobile-fact-list { margin: 8px 0 0; padding-left: 1.1em; display: flex; flex-direction: column; gap: 6px; font-size: 0.86rem; }
-    .section-kicker { font-size: 0.78rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 12px; border: none; padding: 0; }
+    .section-kicker { font-size: 0.84rem; font-weight: 650; color: var(--muted); margin: 0 0 12px; border: none; padding: 0; }
     .search-section { margin-bottom: 24px; }
     .result-list { display: flex; flex-direction: column; gap: 10px; }
     .result-card { display: block; padding: 14px 16px; border-radius: 10px; border: 1px solid var(--border); background: var(--canvas); text-decoration: none; color: var(--text); transition: border-color 0.15s ease; }
@@ -4093,20 +4411,20 @@ DASHBOARD_CSS = (
     .crumb-sep { color: var(--muted); opacity: 0.6; }
     .doc-meta-bar { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; font-size: 0.81rem; color: var(--muted); padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--border); }
     .doc-source-foot { margin-top: 28px; padding-top: 12px; border-top: 1px dashed var(--border); font-size: 0.81rem; color: var(--muted); }
-    .meta-mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.96em; color: var(--muted); }
+    .meta-mono { font-family: var(--font-mono); font-size: 0.96em; color: var(--muted); }
     .reader h1, .reader h2, .reader h3, .reader h4 { color: var(--text); font-weight: 700; line-height: 1.28; letter-spacing: -0.02em; scroll-margin-top: 72px; text-wrap: balance; }
     .reader h1 { font-size: 2rem; margin: 0 0 0.65em; }
     .reader h2 { font-size: 1.45rem; margin-top: 1.85em; margin-bottom: 0.55em; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
-    .reader h2.section-kicker { font-size: 0.78rem; margin: 0 0 12px; border: none; padding: 0; letter-spacing: 0.06em; color: var(--muted); }
+    .reader h2.section-kicker { font-size: 0.84rem; font-weight: 650; margin: 0 0 12px; border: none; padding: 0; letter-spacing: 0; color: var(--muted); }
     .reader h3 { font-size: 1.14rem; margin-top: 1.45em; margin-bottom: 0.45em; }
-    .reader h4 { font-size: 0.96rem; margin-top: 1.2em; margin-bottom: 0.4em; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .reader h4 { font-size: 0.96rem; margin-top: 1.2em; margin-bottom: 0.4em; color: var(--muted); }
     .reader p { margin: 0 0 1.05em; max-width: 68ch; text-wrap: pretty; }
     .reader ul, .reader ol { margin: 0 0 1.15em; padding-left: 1.5em; max-width: 68ch; }
     .reader li { margin-bottom: 0.4em; text-wrap: pretty; }
     .reader hr { border: none; border-top: 1px solid var(--border); margin: 1.8em 0; }
-    code { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--code-inline-bg); color: var(--code-inline-fg); padding: 2px 5px; border-radius: 4px; font-size: 0.86em; word-break: break-word; }
+    code { font-family: var(--font-mono); background: var(--code-inline-bg); color: var(--code-inline-fg); padding: 2px 5px; border-radius: 4px; font-size: 0.86em; word-break: break-word; }
     .code-block { margin: 14px 0 18px; border-radius: 8px; overflow: hidden; border: 1px solid var(--border-strong); background: var(--pre-bg); }
-    .code-lang { background: rgba(255,255,255,0.06); color: #cbd5e1; font-size: 0.76rem; font-family: ui-monospace, monospace; text-transform: uppercase; letter-spacing: 0.06em; padding: 6px 14px; border-bottom: 1px solid rgba(255,255,255,0.08); }
+    .code-lang { background: var(--code-lang-bg); color: var(--code-lang-fg); font-size: 0.78rem; font-family: var(--font-mono); font-weight: 600; padding: 6px 14px; border-bottom: 1px solid var(--code-lang-border); }
     pre { background: var(--pre-bg); color: var(--pre-fg); margin: 0; padding: 14px 16px; overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; line-height: 1.55; font-size: 0.86rem; }
     pre code { word-break: normal; padding: 0; background: transparent; color: inherit; font-size: inherit; }
     blockquote { margin: 16px 0; padding: 12px 16px; max-width: 72ch; border: 1px solid var(--accent-border); background: var(--quote-bg); border-radius: 8px; }
@@ -4122,9 +4440,9 @@ DASHBOARD_CSS = (
     .pager-link { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: 8px; background: var(--bg); text-decoration: none; color: var(--text); min-width: 0; }
     .pager-link:hover { background: var(--accent-soft); }
     .pager-next { text-align: right; }
-    .pager-dir { font-size: 0.74rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    .pager-dir { font-size: 0.78rem; font-weight: 600; color: var(--muted); }
     .pager-title { font-size: 0.86rem; font-weight: 600; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .pager-mid { display: inline-flex; align-items: center; min-height: 32px; font-size: 0.78rem; font-weight: 600; color: var(--muted); text-decoration: none; padding: 6px 10px; border-radius: 6px; background: var(--panel); white-space: nowrap; }
+    .pager-mid { display: inline-flex; align-items: center; min-height: 32px; font-size: 0.78rem; font-weight: 600; color: var(--muted); text-decoration: none; padding: 6px 10px; border-radius: 6px; background: var(--panel); white-space: nowrap; font-variant-numeric: tabular-nums; }
     .pager-mid:hover { color: var(--accent); background: var(--accent-soft); }
     .connected-section { margin-top: 26px; padding-top: 18px; border-top: 1px solid var(--border); }
     .connected-section .connected-title { font-size: 1.14rem; margin: 0 0 10px; border: none; padding: 0; }
@@ -4133,7 +4451,7 @@ DASHBOARD_CSS = (
     .conn-item:hover { background: var(--accent-soft); color: var(--accent); }
     .facts-col { padding: 16px 14px 28px 12px; border-left: 1px solid var(--border); background: var(--bg); height: calc(100vh - var(--header-h)); overflow-y: auto; position: sticky; top: var(--header-h); }
     .toc-nav { padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 2px; }
-    .toc-header { font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 5px; }
+    .toc-header { font-size: 0.78rem; font-weight: 650; color: var(--muted); margin-bottom: 5px; }
     .toc-link { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; text-decoration: none; color: var(--muted); font-size: 0.8rem; line-height: 1.35; padding: 5px 8px; min-height: 28px; border-left: 2px solid var(--border-strong); }
     .toc-link:hover { color: var(--accent); border-left-color: var(--accent); background: var(--panel); }
     .toc-cnt { font-size: 0.72rem; color: var(--muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
@@ -4147,7 +4465,9 @@ DASHBOARD_CSS = (
     .fact-add > summary { cursor: pointer; display: flex; align-items: center; min-height: 32px; font-size: 0.79rem; font-weight: 600; color: var(--accent); background: var(--accent-soft); border: 1px solid var(--accent-border); border-radius: 6px; padding: 5px 10px; list-style: none; }
     .fact-add > summary::-webkit-details-marker { display: none; }
     .fact-add-form { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; padding: 10px; border-radius: 8px; background: var(--canvas); border: 1px solid var(--border-strong); }
-    .muted { color: var(--muted); font-size: 0.8rem; }
+    .muted { color: var(--muted); font-size: 0.82rem; }
+    .muted a, .inline-action { color: var(--accent); font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
+    .muted a:hover, .inline-action:hover { color: var(--text); }
     .fact-card { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--canvas); margin-bottom: 8px; font-size: 0.83rem; overflow-wrap: break-word; }
     .fact-card.superseded { background: var(--retired-bg); border-color: var(--retired-border); border-style: dashed; }
     .fact-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
@@ -4160,10 +4480,10 @@ DASHBOARD_CSS = (
     .danger-btn { background: var(--red-bg); color: var(--red); border: 1px solid var(--border-strong); border-radius: 5px; padding: 6px 10px; min-height: 30px; font-size: 0.76rem; font-weight: 700; cursor: pointer; }
     .fact-subject { font-weight: 700; color: var(--text); text-transform: capitalize; }
     .fact-text { margin-top: 6px; color: var(--text-body); line-height: 1.48; }
-    .fact-reason { margin-top: 4px; font-size: 0.76rem; color: var(--muted); }
-    .badge { display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 0.71rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.02em; }
+    .fact-reason { margin-top: 4px; font-size: 0.76rem; color: var(--muted); display: flex; flex-wrap: wrap; gap: 2px 8px; }
+    .badge { display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 0.74rem; font-weight: 650; }
     .guide-badge { background: var(--panel); color: var(--muted); border: 1px solid var(--border-strong); }
-    .topic-badge { background: var(--panel); color: var(--text); border: 1px solid var(--border); text-transform: none; font-weight: 600; }
+    .topic-badge { background: var(--panel); color: var(--text); border: 1px solid var(--border); font-weight: 600; }
     .valid-badge { background: var(--green-bg); color: var(--green); }
     .invalid-badge { background: var(--red-bg); color: var(--red); }
     .cat-fact { background: var(--fact-bg); color: var(--fact-fg); }
@@ -4172,7 +4492,7 @@ DASHBOARD_CSS = (
     .cat-strength, .cat-progress { background: var(--green-bg); color: var(--green); }
     .cat-decision, .cat-preference { background: var(--amber-bg); color: var(--amber); }
     .scope-badge { background: var(--accent-soft); color: var(--accent); }
-    .fact-meta { margin-top: 5px; font-size: 0.74rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .fact-meta { margin-top: 6px; font-size: 0.74rem; color: var(--muted); font-variant-numeric: tabular-nums; display: flex; flex-wrap: wrap; gap: 2px 10px; }
     @media (max-width: 1120px) {
       header { flex-wrap: wrap; padding: 8px 14px; gap: 8px; position: static; }
       .mobile-search-facts { display: block; }
@@ -4195,7 +4515,7 @@ DASHBOARD_CSS = (
       }
     }
     .sidebar-tags { margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
-    .sidebar-tags-summary { padding: 4px 6px; min-height: 30px; font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .sidebar-tags-summary { padding: 4px 6px; min-height: 30px; font-size: 0.78rem; font-weight: 650; color: var(--muted); }
     .sidebar-tags-summary:hover { background: var(--panel); color: var(--text); }
     .sidebar-tag-cloud { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
     .filter-chip, .tag-chip, .doc-tag-pill, .label-dir-pill { display: inline-flex; align-items: center; border-radius: 999px; font-weight: 600; text-decoration: none; border: 1px solid var(--border); transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease; }
@@ -4230,11 +4550,12 @@ DASHBOARD_CSS = (
       .folder-row, .filter-chip, .tag-chip, .doc-tag-pill, .label-dir-pill, .result-card { transition: none; }
     }
     @media (max-width: 768px) {
-      header { padding: 8px 12px; gap: 8px; }
-      .brand { font-size: 0.94rem; min-height: 40px; }
+      header { padding: 8px 12px; gap: 6px; }
+      .brand-wrap { gap: 5px; }
+      .brand { font-size: 0.88rem; min-height: 40px; gap: 5px; padding: 2px; }
       .brand-long, .desktop-actions { display: none; }
-      .mobile-menu { display: block; }
-      .mobile-menu > summary { min-height: 44px; min-width: 44px; justify-content: center; padding: 8px 12px; }
+      .mobile-menu { display: block; margin-left: auto; }
+      .mobile-menu > summary { min-height: 40px; min-width: 40px; justify-content: center; padding: 6px 9px; font-size: 0.78rem; }
       .mobile-menu-panel { position: absolute; right: 0; top: calc(100% + 6px); z-index: 60; width: 280px; max-width: calc(100vw - 24px); padding: 12px; background: var(--canvas); border: 1px solid var(--border-strong); border-radius: 12px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 10px; }
       .mobile-menu-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
       .mobile-menu-links { display: flex; flex-direction: column; gap: 6px; }
@@ -4243,7 +4564,7 @@ DASHBOARD_CSS = (
       .mobile-upload-form { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
       .mobile-upload-form select, .mobile-upload-form input { background: var(--bg); color: var(--text); border: 1px solid var(--border-strong); border-radius: 6px; padding: 8px; font-size: 15px; width: 100%; }
       .mobile-upload-form button { background: var(--accent); color: var(--accent-fg); border: none; border-radius: 6px; padding: 10px; min-height: 42px; font-weight: 700; cursor: pointer; }
-      .nav-pill { min-height: 40px; padding: 6px 10px; font-size: 0.8rem; }
+      .nav-pill { min-height: 40px; padding: 5px 8px; font-size: 0.78rem; gap: 4px; }
       .tag-chip, .doc-tag-pill, .filter-chip, .label-dir-pill-sm { min-height: 36px; padding: 5px 11px; }
       .sidebar-tags-all { min-height: 36px; }
       .search-form { order: 3; flex: 1 1 100%; max-width: 100%; }
@@ -4262,6 +4583,25 @@ DASHBOARD_CSS = (
       .table-wrap table { font-size: 0.84rem; }
       th, td { padding: 9px 11px; }
       pre { padding: 12px; font-size: 0.81rem; }
+    }
+    .task-item { list-style: none; margin-left: -1.35em; display: flex; align-items: flex-start; gap: 9px; }
+    .task-box { flex-shrink: 0; width: 17px; height: 17px; margin-top: 4px; display: inline-flex; align-items: center; justify-content: center; border-radius: 4px; border: 1.5px solid var(--border-strong); background: var(--canvas); color: var(--green); font-size: 0.76rem; font-weight: 800; line-height: 1; }
+    .task-done .task-box { background: var(--green-bg); border-color: var(--green); }
+    .task-done .task-label { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--border-strong); }
+    .task-label { min-width: 0; }
+    @page { margin: 16mm; }
+    @media print {
+      html, body, .app-shell, .reader-wrap, .reader-sheet { background: var(--canvas) !important; color: var(--text) !important; min-height: auto !important; }
+      header, .mobile-tabs, .sidebar, .facts-col, .skip-link, .search-banner, .search-meta-actions, .pager-nav, .doc-tags-bar, .dl-btn, .confirm-box, .mobile-search-facts { display: none !important; }
+      .layout { display: block !important; min-height: auto !important; }
+      .reader-wrap { padding: 0 !important; display: block !important; }
+      .reader, .reader-sheet { max-width: none !important; border: none !important; box-shadow: none !important; padding: 0 !important; }
+      .reader p, .reader ul, .reader ol, blockquote { max-width: none !important; }
+      .reader h1, .reader h2, .reader h3, .reader h4 { break-after: avoid; }
+      .code-block, .table-wrap, blockquote, .connected-section { break-inside: avoid; }
+      .conn-item { background: var(--canvas) !important; border: 1px solid var(--border); }
+      .reader pre { background: var(--bg) !important; color: var(--text) !important; white-space: pre-wrap; word-break: break-word; border: 1px solid var(--border-strong); }
+      .reader a { color: var(--text) !important; text-decoration: none; border-bottom: none !important; }
     }"""
 )
 
@@ -4276,6 +4616,7 @@ def render_dashboard_page(
     search_query: str = "",
     tag_filter: str = "",
     view: str = "",
+    page: int = 1,
     base_path: str = "/",
     session_token: str = "",
     theme: str = "auto",
@@ -4304,13 +4645,21 @@ def render_dashboard_page(
     q_clean = (search_query or "").strip()
     active_tag = "" if q_clean else _normalize_tag(tag_filter)
     view_mode = (view or "").strip().lower()
+    search_per_page = 40
+    search_page = max(1, min(int(page or 1), 250))
+    search_offset = (search_page - 1) * search_per_page
     if q_clean:
-        search_res = op_search(conn, query=q_clean, scope=scope_filter, include_history=True, limit=40)
+        search_res = op_search(
+            conn, query=q_clean, scope=scope_filter, include_history=True, limit=search_per_page, offset=search_offset
+        )
     else:
         search_res = {
             "facts": _query_recent_facts(conn, norm_scope=scope_filter, val_mode="all", limit=40),
             "notes": [],
             "notes_total": 0,
+            "offset": 0,
+            "limit": search_per_page,
+            "has_more": False,
         }
 
     note_tags_by_path: dict[str, list[str]] = {str(n["path"]): _note_tags_norm(n) for n in all_scope_notes}
@@ -4455,7 +4804,7 @@ def render_dashboard_page(
         f'<span class="tree-count">{len(scope_tag_counts)}</span></summary>'
         f'<div class="sidebar-tag-cloud">{sidebar_tag_chips}</div>'
         f'<a class="sidebar-tags-all" href="{scope_qs}&view=tags">'
-        f'Browse all {len(scope_tag_counts)} labels →</a>'
+        f'Browse all {len(scope_tag_counts)} labels</a>'
         f"</details>"
         if scope_tag_counts
         else ""
@@ -4694,6 +5043,8 @@ def render_dashboard_page(
         cur_qs.append(("tag", active_tag))
     if q_clean:
         cur_qs.append(("q", q_clean))
+        if search_page > 1:
+            cur_qs.append(("page", str(search_page)))
     current_page_url = f"{base_path or '/'}?{urllib.parse.urlencode(cur_qs)}"
 
     all_facts = list(search_res["facts"])
@@ -4707,22 +5058,22 @@ def render_dashboard_page(
         subj_label = _humanize_subject(str(f.get("subject") or ""))
         subj = f"<span class='fact-subject'>{html.escape(subj_label)}</span> " if subj_label else ""
         row_text = f"{subj}{html.escape(_clean_latex_inline(str(f['fact'])))}"
-        state_badge = "<span class='badge valid-badge'>VALID</span>"
+        state_badge = "<span class='badge valid-badge'>Valid</span>"
         history_note = ""
         action_html = ""
         if is_inv:
-            label = "SUPERSEDED" if f.get("status") == "superseded" else "INVALIDATED"
+            label = "Superseded" if f.get("status") == "superseded" else "Invalidated"
             state_badge = f"<span class='badge invalid-badge'>{label}</span>"
             row_text = f"<del>{row_text}</del>"
             extra_parts: list[str] = []
             if f.get("superseded_by"):
-                extra_parts.append(f"replaced by #{f['superseded_by']}")
+                extra_parts.append(f"<span>replaced by #{f['superseded_by']}</span>")
             if f.get("invalidated_reason"):
-                extra_parts.append(html.escape(str(f["invalidated_reason"])))
+                extra_parts.append(f"<span>{html.escape(str(f['invalidated_reason']))}</span>")
             if f.get("invalidated_by"):
-                extra_parts.append(f"by {html.escape(str(f['invalidated_by']))}")
+                extra_parts.append(f"<span>by {html.escape(str(f['invalidated_by']))}</span>")
             if extra_parts:
-                history_note = f"<div class='fact-reason'>{' · '.join(extra_parts)}</div>"
+                history_note = f"<div class='fact-reason'>{''.join(extra_parts)}</div>"
         elif actor == "owner":
             action_html = (
                 f"<details class='confirm-box'>"
@@ -4737,6 +5088,9 @@ def render_dashboard_page(
                 f"<button type='submit' class='danger-btn'>Confirm retire</button>"
                 f"</form></details>"
             )
+        date_span = html.escape(str(f["valid_from"])[:10]) + (
+            f" to {html.escape(str(f['valid_until'])[:10])}" if f.get("valid_until") else ""
+        )
         facts_html_rows.append(
             f"<div class='fact-card {'superseded' if is_inv else ''}'>"
             f"<div class='fact-head'><div class='fact-badges'>{state_badge} "
@@ -4744,9 +5098,7 @@ def render_dashboard_page(
             f"<span class='badge scope-badge'>{html.escape(str(f['scope']))}</span></div>{action_html}</div>"
             f"<div class='fact-text'>{row_text}</div>"
             f"{history_note}"
-            f"<div class='fact-meta'>#{f['id']} · by <span class='meta-mono'>{html.escape(str(f['author']))}</span> · {html.escape(str(f['valid_from'])[:10])}"
-            + (f" → {html.escape(str(f['valid_until'])[:10])}" if f.get("valid_until") else "")
-            + "</div></div>"
+            f"<div class='fact-meta'><span>#{f['id']}</span><span>by <span class='meta-mono'>{html.escape(str(f['author']))}</span></span><span>{date_span}</span></div></div>"
         )
     facts_block = "\n".join(facts_html_rows) or "<p class='muted'>No matching AI facts in this folder yet.</p>"
     add_fact_html = ""
@@ -4820,28 +5172,64 @@ def render_dashboard_page(
                 + (f'<p class="result-snippet">{m_snip}</p>' if m_snip else "")
                 + "</a>"
             )
-        count_phrase = (
-            f"Showing top <strong>{len(matched_notes_list)}</strong> of <strong>{matched_notes_total}</strong> pages"
-            if matched_notes_total > len(matched_notes_list)
-            else f"Found <strong>{len(matched_notes_list)}</strong> page(s)"
-        )
+        total_pages = max(1, (matched_notes_total + search_per_page - 1) // search_per_page)
+        if matched_notes_list and matched_notes_total > len(matched_notes_list):
+            range_start = search_offset + 1
+            range_end = search_offset + len(matched_notes_list)
+            count_phrase = f"Showing <strong>{range_start}–{range_end}</strong> of <strong>{matched_notes_total}</strong> pages"
+        elif matched_notes_total > 0 and not matched_notes_list and search_page > 1:
+            count_phrase = f"Page <strong>{search_page}</strong> is past the end ({matched_notes_total} total)"
+        else:
+            count_phrase = f"Found <strong>{len(matched_notes_list)}</strong> page(s)"
+
+        search_pager_html = ""
+        top_pager_html = ""
+        if total_pages > 1:
+            prev_href = f"{scope_qs}&q={urllib.parse.quote(q_clean)}&page={search_page - 1}"
+            next_href = f"{scope_qs}&q={urllib.parse.quote(q_clean)}&page={search_page + 1}"
+            prev_pg = (
+                f'<a class="pager-link" href="{prev_href}">'
+                f'<span class="pager-dir">← Previous</span>'
+                f'<span class="pager-title">Page {search_page - 1} of {total_pages}</span></a>'
+                if search_page > 1
+                else "<span></span>"
+            )
+            next_pg = (
+                f'<a class="pager-link pager-next" href="{next_href}">'
+                f'<span class="pager-dir">Next →</span>'
+                f'<span class="pager-title">Page {search_page + 1} of {total_pages}</span></a>'
+                if search_page < total_pages
+                else "<span></span>"
+            )
+            search_pager_html = (
+                f'<nav class="pager-nav" aria-label="Search result pages">'
+                f'{prev_pg}<span class="pager-mid">Page {search_page} / {total_pages}</span>{next_pg}</nav>'
+            )
+            top_prev = f'<a class="page-pill" href="{prev_href}">Previous</a>' if search_page > 1 else ""
+            top_next = f'<a class="page-pill" href="{next_href}">Next</a>' if search_page < total_pages else ""
+            top_pager_html = f'{top_prev}<span class="page-pill-state">Page {search_page} / {total_pages}</span>{top_next}'
+
         pages_section = (
             "<section class='search-section'>"
             f"<h2 class='section-kicker'>Matching Pages ({matched_notes_total})</h2>"
             + (f'<div class="result-list">{"".join(page_cards_html)}</div>' if page_cards_html else
                f'<p class="muted">No pages matched <code>{html.escape(q_clean)}</code>'
                + (f' in <strong>{html.escape(_folder_label(scope_filter))}</strong>. '
-                  f'<a href="{safe_base_path}?scope=&q={urllib.parse.quote(q_clean)}">Search the entire vault instead →</a>'
+                  f'<a href="{safe_base_path}?scope=&q={urllib.parse.quote(q_clean)}">Search the entire vault instead</a>'
                   if scope_filter else '. Try shorter keywords.')
                + "</p>")
+            + search_pager_html
             + "</section>"
         )
         reader_body_html = (
             "<div class='search-header'>"
             f"<h1>Search: <span class='meta-mono'>{html.escape(q_clean)}</span></h1>"
+            "<div class='search-meta-bar'>"
             f"<p class='muted'>{count_phrase} and <strong>{active_fact_count}</strong> active fact(s)"
             + (f" in <strong>{html.escape(_folder_label(scope_filter))}</strong>" if scope_filter else " across the entire vault")
-            + f" · <a href='{scope_qs}&view=topics'>Clear search</a></p>"
+            + "</p>"
+            f"<div class='search-meta-actions'>{top_pager_html}<a class='inline-action' href='{scope_qs}&view=topics'>Clear search</a></div>"
+            "</div>"
             f"<div class='filter-chip-row'>{''.join(filter_chips)}</div>"
             "</div>"
             + mobile_facts_html
@@ -4876,7 +5264,7 @@ def render_dashboard_page(
                 if same_narrow_scope and len(b_list) > 12:
                     more_html = (
                         f'<a class="topic-more-link" href="{safe_base_path}?scope={urllib.parse.quote(common_scope)}&view=topics">'
-                        f'Browse all {len(b_list)} pages →</a>'
+                        f'Browse all {len(b_list)} pages</a>'
                     )
                 else:
                     rest_cap = b_list[5:25]
@@ -4886,7 +5274,7 @@ def render_dashboard_page(
                         for it in rest_cap
                     )
                     tail_hint = (
-                        f'<p class="muted">Showing 25 of {len(b_list)} — use Search or the folder tree for the rest.</p>'
+                        f'<p class="muted">Showing 25 of {len(b_list)}; use Search or the folder tree for the rest.</p>'
                         if len(b_list) > 25
                         else ""
                     )
@@ -4934,7 +5322,7 @@ def render_dashboard_page(
         featured_pills = _label_dir_pills(study_tags)
         all_pills = _label_dir_pills(all_tags_az, "label-dir-pill-sm")
         scope_toggle = (
-            f" · <a href='{safe_base_path}?scope=&view=tags'>View labels across entire vault ({len(_count_tags(all_vault_notes))}) →</a>"
+            f" <a href='{safe_base_path}?scope=&view=tags'>View labels across entire vault ({len(_count_tags(all_vault_notes))})</a>"
             if scope_filter
             else ""
         )
@@ -4942,7 +5330,7 @@ def render_dashboard_page(
             "<div class='topics-header'>"
             f"<h1>Labels in {html.escape(heading_scope)}</h1>"
             f"<p class='muted'><strong>{len(scope_tag_counts)}</strong> labels across <strong>{len(all_scope_notes)}</strong> pages. "
-            f"Pick any label to see every linked page in study order{scope_toggle}</p>"
+            f"Pick any label to see every linked page in study order.{scope_toggle}</p>"
             "</div>"
             + (
                 "<section class='label-section'>"
@@ -5216,7 +5604,7 @@ def build_openapi_schema(server_url: str) -> dict[str, object]:
         "openapi": "3.1.0",
         "info": {
             "title": "Vyn Unified Cross-Agent Memory & Obsidian Vault API",
-            "version": "1.4.0",
+            "version": "1.5.0",
             "description": (
                 "Complete shared memory and Obsidian vault API across ChatGPT, Claude, Hermes (and its profiles), "
                 f"and Antigravity. Every agent can read all scopes ({', '.join(READABLE_SCOPES)}). "
@@ -5246,8 +5634,64 @@ def build_openapi_schema(server_url: str) -> dict[str, object]:
                         {"name": "category", "in": "query", "required": False, "schema": {"type": "string"}},
                         {"name": "validity", "in": "query", "required": False, "schema": {"type": "string", "enum": ["valid", "invalid", "all"], "default": "valid"}},
                         {"name": "include_history", "in": "query", "required": False, "schema": {"type": "boolean", "default": False}},
+                        {"name": "limit", "in": "query", "required": False, "schema": {"type": "integer", "default": 15}},
+                        {"name": "offset", "in": "query", "required": False, "schema": {"type": "integer", "default": 0}},
                     ],
                     "responses": {"200": {"description": "Matching facts, inline observations, and notes"}},
+                }
+            },
+            "/api/v1/tags": {
+                "get": {
+                    "operationId": "memoryListTags",
+                    "summary": "List all tags/labels used across notes with note counts.",
+                    "parameters": [
+                        {"name": "scope", "in": "query", "required": False, "schema": {"type": "string"}},
+                    ],
+                    "responses": {"200": {"description": "Tags and note counts"}},
+                }
+            },
+            "/api/v1/recent": {
+                "get": {
+                    "operationId": "memoryRecent",
+                    "summary": "List the most recently updated notes across the vault or within a scope.",
+                    "parameters": [
+                        {"name": "scope", "in": "query", "required": False, "schema": {"type": "string"}},
+                        {"name": "limit", "in": "query", "required": False, "schema": {"type": "integer", "default": 20}},
+                    ],
+                    "responses": {"200": {"description": "Recently updated notes"}},
+                }
+            },
+            "/api/v1/check-links": {
+                "get": {
+                    "operationId": "memoryCheckLinks",
+                    "summary": "Audit vault hygiene: list unresolved [[wikilinks]], orphan notes, and fact counts.",
+                    "parameters": [
+                        {"name": "scope", "in": "query", "required": False, "schema": {"type": "string"}},
+                        {"name": "limit", "in": "query", "required": False, "schema": {"type": "integer", "default": 50}},
+                    ],
+                    "responses": {"200": {"description": "Broken links, orphan notes, and fact health summary"}},
+                }
+            },
+            "/api/v1/archive": {
+                "post": {
+                    "operationId": "memoryArchiveNote",
+                    "summary": "Safely archive an obsolete note into .trash/YYYY-MM-DD/<path>, remove it from search, and report any backlinks.",
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["path"],
+                                    "properties": {
+                                        "path": {"type": "string"},
+                                        "reason": {"type": "string"},
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {"200": {"description": "Archived note metadata and broken_backlinks"}},
                 }
             },
             "/api/v1/fact-check": {
@@ -5584,7 +6028,8 @@ def _omni_configured() -> bool:
 
 CARD_CSS = BASE_THEME_CSS + """
 *{box-sizing:border-box}
-body{background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;display:flex;justify-content:center;align-items:flex-start;min-height:100vh;padding:44px 16px;margin:0;line-height:1.55}
+html,body{overflow-x:clip}
+body{background:var(--bg);color:var(--text);font-family:var(--font-sans);display:flex;justify-content:center;align-items:flex-start;min-height:100vh;padding:44px 16px;margin:0;line-height:1.55;caret-color:var(--accent)}
 .card{background:var(--canvas);padding:28px 28px 24px;border-radius:12px;border:1px solid var(--border);box-shadow:var(--shadow);max-width:var(--w);width:100%}
 .card-top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px;padding-bottom:14px;border-bottom:1px solid var(--border)}
 .card-brand{display:inline-flex;align-items:center;gap:8px;color:var(--text);text-decoration:none;font-size:14px;font-weight:700;letter-spacing:-0.01em;min-height:44px}
@@ -5599,7 +6044,7 @@ p{margin:0 0 14px;text-wrap:pretty}
 .muted{color:var(--muted);font-size:13px}
 .err-box{color:var(--red);background:var(--red-bg);padding:11px 14px;border-radius:8px;border:1px solid var(--border-strong);font-size:14px;font-weight:500}
 .status-ok{color:var(--green);background:var(--green-bg);padding:10px 14px;border-radius:8px;font-size:14px;font-weight:500}
-.code{font:700 1.65rem/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.14em;margin:8px 0 18px;padding:12px 16px;border-radius:8px;background:var(--panel);color:var(--text);text-align:center}
+.code{font-family:var(--font-mono);font-weight:700;font-size:1.65rem;line-height:1.2;letter-spacing:.14em;margin:8px 0 18px;padding:12px 16px;border-radius:8px;background:var(--panel);color:var(--text);text-align:center}
 label{display:block;color:var(--text);font-size:13px;font-weight:600;margin:10px 0 4px}
 input,select,button,.cta-btn{width:100%;min-height:44px;padding:10px 14px;margin:6px 0;border-radius:8px;font-size:15px;font-family:inherit}
 input,select{border:1px solid var(--border-strong);background:var(--canvas);color:var(--text)}
@@ -5610,7 +6055,7 @@ button.secondary{background:var(--panel);color:var(--text);border:1px solid var(
 button.secondary:hover{background:var(--panel-hover)}
 button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 a{color:var(--accent);text-underline-offset:3px}
-code{background:var(--code-inline-bg);color:var(--code-inline-fg);padding:2px 5px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:0.88em}
+code{background:var(--code-inline-bg);color:var(--code-inline-fg);padding:2px 5px;border-radius:4px;font-family:var(--font-mono);font-size:0.88em}
 pre{background:var(--pre-bg);color:var(--pre-fg);border-radius:8px;padding:12px 14px;overflow-x:auto;font-size:13px;line-height:1.5;margin:10px 0 14px}
 details{margin:16px 0;border-top:1px solid var(--border);padding-top:14px}
 summary{color:var(--text);font-size:13.5px;font-weight:600;cursor:pointer;min-height:44px;display:flex;align-items:center;gap:6px;list-style:none}
@@ -5622,7 +6067,7 @@ details:not(.confirm-box)[open]>summary::before{content:"▾";color:var(--accent
 .valid-badge{background:var(--green-bg);color:var(--green)}
 .table-wrap{overflow-x:auto;margin:12px 0 18px}
 table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;margin:0}
-th{text-align:left;color:var(--muted);font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;padding:10px 10px;border-bottom:1px solid var(--border)}
+th{text-align:left;color:var(--muted);font-size:12.5px;font-weight:650;padding:10px 10px;border-bottom:1px solid var(--border)}
 td{padding:12px 10px;border-bottom:1px solid var(--border);vertical-align:middle}
 tr:last-child td{border-bottom:0}
 .confirm-box{margin:0;border:0;padding:0;display:inline-block;position:relative}
@@ -5960,6 +6405,16 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
     def client_ip(self) -> str:
         return _client_ip(self.headers, getattr(self, "client_address", None))
 
+    def _maybe_gzip(self, body: bytes) -> tuple[bytes, bool]:
+        if len(body) < 1024:
+            return body, False
+        ae = (self.headers.get("Accept-Encoding") or "").lower() if hasattr(self, "headers") and self.headers else ""
+        for part in ae.split(","):
+            enc, _, params = part.strip().partition(";")
+            if enc.strip() == "gzip" and not re.search(r"\bq\s*=\s*0(?:\.0+)?\b", params):
+                return gzip.compress(body, compresslevel=5), True
+        return body, False
+
     def send_json(
         self,
         status: int,
@@ -5968,10 +6423,14 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
         *,
         cors: bool = True,
     ) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body, compressed = self._maybe_gzip(raw_body)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Vary", "Accept-Encoding")
+        if compressed:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         if cors:
@@ -5997,10 +6456,14 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
         csp: str = DASHBOARD_CSP,
         coop: bool | None = None,
     ) -> None:
-        body = html_text.encode("utf-8")
+        raw_body = html_text.encode("utf-8")
+        body, compressed = self._maybe_gzip(raw_body)
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Vary", "Accept-Encoding")
+        if compressed:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
@@ -6593,6 +7056,8 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
                 conn, query=arg("query", "q"), scope=arg("scope"), category=arg("category"),
                 include_history=arg("include_history", default="false").lower() in ("1", "true", "yes"),
                 validity=arg("validity"),
+                limit=_safe_int(arg("limit", default="15"), "limit", default=15),
+                offset=_safe_int(arg("offset", default="0"), "offset", default=0),
             ),
             "/api/v1/fact-check": lambda: op_check_facts(
                 conn, statement=arg("statement", "q"), scope=arg("scope"), subject=arg("subject"),
@@ -6603,6 +7068,12 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
             ),
             "/api/v1/notes": lambda: op_list_notes(conn, scope=arg("scope"), tag=arg("tag")),
             "/api/v1/tags": lambda: op_list_tags(conn, scope=arg("scope")),
+            "/api/v1/recent": lambda: op_recent_notes(
+                conn, scope=arg("scope"), limit=_safe_int(arg("limit", default="20"), "limit", default=20)
+            ),
+            "/api/v1/check-links": lambda: op_check_links(
+                conn, scope=arg("scope"), limit=_safe_int(arg("limit", default="50"), "limit", default=50)
+            ),
             "/api/v1/note": lambda: op_read_note(conn, arg("path")),
         }  # fmt: skip
         if route in read_api:
@@ -6653,7 +7124,7 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "name": "vyn-memory",
-                    "version": "1.4.0",
+                    "version": "1.5.0",
                     "actor": actor,
                     "writable_scopes": writable_scopes_for(actor),
                     "transport": "streamable-http",
@@ -6671,6 +7142,8 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
                     cors=False,
                 )
                 return
+            raw_page = (query.get("page") or ["1"])[0].strip()
+            page_num = int(raw_page) if raw_page.isdigit() and int(raw_page) >= 1 else 1
             page = render_dashboard_page(
                 conn,
                 actor,
@@ -6679,6 +7152,7 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
                 search_query=(query.get("q") or [""])[0],
                 tag_filter=(query.get("tag") or [""])[0],
                 view=(query.get("view") or [""])[0],
+                page=page_num,
                 session_token=self.owner_cookie_token(),
                 theme=theme,
             )
@@ -7319,6 +7793,12 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
             if route == "/api/v1/move":
                 res = op_move_note(
                     conn, effective_actor, path=str(data.get("path") or ""), new_path=str(data.get("new_path") or "")
+                )
+                self.send_json(200, res)
+                return
+            if route == "/api/v1/archive":
+                res = op_archive_note(
+                    conn, effective_actor, path=str(data.get("path") or ""), reason=str(data.get("reason") or "")
                 )
                 self.send_json(200, res)
                 return

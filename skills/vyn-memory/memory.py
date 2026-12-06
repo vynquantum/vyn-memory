@@ -210,6 +210,8 @@ def main() -> int:
     p_search.add_argument("--category", default="")
     p_search.add_argument("--validity", default="valid", choices=["valid", "invalid", "all"])
     p_search.add_argument("--history", action="store_true", help="Include superseded and invalidated facts (same as --validity all)")
+    p_search.add_argument("--limit", type=int, default=15, help="Max results (1-50)")
+    p_search.add_argument("--offset", type=int, default=0, help="Skip this many matching notes for pagination")
 
     p_check = sub.add_parser("check-fact", help="Fact-check a claim or topic against active facts, history, and vault notes")
     p_check.add_argument("statement", nargs="?", default="", help="Claim or question to verify against memory")
@@ -237,6 +239,17 @@ def main() -> int:
     p_list = sub.add_parser("list-notes", help="List indexed Markdown notes in the Obsidian vault")
     p_list.add_argument("--scope", default="")
 
+    p_tags = sub.add_parser("tags", help="List tags/labels across notes with counts")
+    p_tags.add_argument("--scope", default="")
+
+    p_recent = sub.add_parser("recent", help="List the most recently updated notes")
+    p_recent.add_argument("--scope", default="")
+    p_recent.add_argument("--limit", type=int, default=20)
+
+    p_links = sub.add_parser("check-links", help="Audit unresolved [[wikilinks]], orphan notes, and fact counts")
+    p_links.add_argument("--scope", default="")
+    p_links.add_argument("--limit", type=int, default=50)
+
     p_read = sub.add_parser("read-note", help="Read a Markdown note and its 1-hop [[wikilink]] graph context")
     p_read.add_argument("path")
 
@@ -263,6 +276,10 @@ def main() -> int:
     p_move.add_argument("path")
     p_move.add_argument("new_path")
 
+    p_arch = sub.add_parser("archive-note", help="Safely archive a note into .trash/YYYY-MM-DD/ and report any backlinks")
+    p_arch.add_argument("path")
+    p_arch.add_argument("--reason", default="")
+
     p_upload = sub.add_parser("upload", help="Upload and index a .pdf, .docx, or .md file into the Obsidian vault")
     p_upload.add_argument("file_path", help="Local path to .pdf, .docx, .md, or .txt file")
     p_upload.add_argument("--filename", default="", help="Optional target filename or vault path (defaults to basename)")
@@ -287,6 +304,8 @@ def main() -> int:
                 "category": args.category,
                 "validity": validity,
                 "include_history": "true" if validity == "all" else "false",
+                "limit": args.limit,
+                "offset": args.offset,
             },
             subagent=subagent,
         )
@@ -322,6 +341,12 @@ def main() -> int:
         )
     elif args.command == "list-notes":
         res = api_get("/api/v1/notes", {"scope": args.scope}, subagent=subagent)
+    elif args.command == "tags":
+        res = api_get("/api/v1/tags", {"scope": args.scope}, subagent=subagent)
+    elif args.command == "recent":
+        res = api_get("/api/v1/recent", {"scope": args.scope, "limit": args.limit}, subagent=subagent)
+    elif args.command == "check-links":
+        res = api_get("/api/v1/check-links", {"scope": args.scope, "limit": args.limit}, subagent=subagent)
     elif args.command == "read-note":
         res = api_get("/api/v1/note", {"path": args.path}, subagent=subagent)
     elif args.command == "context":
@@ -348,6 +373,8 @@ def main() -> int:
         res = api_post("/api/v1/order", {"path": args.path, "order": args.order}, subagent=subagent)
     elif args.command == "move-note":
         res = api_post("/api/v1/move", {"path": args.path, "new_path": args.new_path}, subagent=subagent)
+    elif args.command == "archive-note":
+        res = api_post("/api/v1/archive", {"path": args.path, "reason": args.reason}, subagent=subagent)
     elif args.command == "upload":
         src = Path(args.file_path).expanduser().resolve()
         if not src.is_file():

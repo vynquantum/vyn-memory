@@ -27,6 +27,10 @@
   "briefing_areas": ["career", "business"],
   "dashboard": {
     "pinned": [["career/00-Read-Before-Interview.md", "Read before an interview"]],
-    "landing": ["career/00-Read-Before-Interview.md"]
+    "landing": ["career/00-Read-Before-Interview.md"],
+    "theme": {
+      "accent": "#7c5305",
+      "accent_dark": "#d9a441"
+    }
   }
 }

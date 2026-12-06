@@ -61,7 +61,10 @@ Fact categories: `fact`, `decision`, `preference`, `progress`, `strength`, `weak
 ```sh
 M briefing --scope projects/<slug>     # start of a session: facts + the 40 newest notes of that scope
 M check-fact "<claim>" [--scope <scope>] [--subject <slug>]   # verify against active facts, history & notes
-M search "<words>" [--scope <scope>] [--validity valid|invalid|all]
+M search "<words>" [--scope <scope>] [--validity valid|invalid|all] [--limit 15] [--offset 0]
+M recent [--scope <scope>] [--limit 20]  # most recently updated notes
+M tags [--scope <scope>]                 # tags/labels with note counts
+M check-links [--scope <scope>]          # vault hygiene: broken [[wikilinks]], orphan notes, fact counts
 M read-note <path.md>                  # one note in full
 M context <path-or-subject> --depth 1  # a note plus what links to it, with related facts
 M remember --scope <scope> --category <category> --subject <slug> "<one self-contained statement>"
@@ -69,6 +72,7 @@ M forget <fact-id> --reason "<why>"    # retire a wrong or outdated fact (kept i
 M write-note <path.md> --title "<title>" --summary "<one line>" --tags "a,b" --mode replace|append|section < note.md
 M set-order <path.md> <n>                # study position in its folder: 00-* maps 0, notes 10, 20, 30… (write-note also takes --order)
 M move-note <old/path.md> <new/path.md>  # rename/move; every [[link]] to it is updated too
+M archive-note <path.md> [--reason "<why>"]  # safely move to .trash/YYYY-MM-DD/ and report any backlinks
 M upload <file.pdf|.docx|.md> --scope <scope> --title "<title>"
 M list-notes [--scope <scope>]         # the whole index; large, prefer search
 ```

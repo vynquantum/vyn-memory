@@ -2342,6 +2342,147 @@ class TestVynMemory(unittest.TestCase):
             else:
                 os.environ["MEMORY_BEHIND_CLOUDFLARE"] = old_cf
 
+    def test_v15_pagination_checklists_gzip_archive_links_and_theme(self) -> None:
+        import gzip as gzip_mod
+
+        # 1. Task checklist rendering & print stylesheet
+        md_html = self.srv.render_markdown_html("- [x] Shipped feature\n- [X] Verified\n- [ ] Follow up\n- Plain bullet\n")
+        self.assertIn('class="task-item task-done"', md_html)
+        self.assertIn('class="task-item task-todo"', md_html)
+        self.assertIn("✓", md_html)
+        self.assertIn("<li>Plain bullet</li>", md_html)
+        self.assertIn("@media print", self.srv.DASHBOARD_CSS)
+
+        # 2. Optional dashboard.theme hex overrides (valid accepted, invalid ignored/rejected)
+        th_css = self.srv._theme_overrides_css({"accent": "#112233", "accent_dark": "#aabbcc", "accent_soft": "javascript:alert(1)"})
+        self.assertIn("--accent: #112233;", th_css)
+        self.assertIn("--accent: #aabbcc;", th_css)
+        self.assertNotIn("javascript:", th_css)
+
+        # 3. Search pagination (op_search offset/has_more + Web UI page=1 & page=2)
+        for idx in range(45):
+            self.srv.op_write_note(
+                self.conn,
+                "claude",
+                path=f"projects/pager/note-{idx:02d}.md",
+                content=f"# Pager Note {idx:02d}\n\nPaginationKeyword token {idx}.\n",
+                scope="projects/pager",
+                tags=["paging"],
+            )
+        p1 = self.srv.op_search(self.conn, query="PaginationKeyword", scope="projects/pager", limit=10, offset=0)
+        p2 = self.srv.op_search(self.conn, query="PaginationKeyword", scope="projects/pager", limit=10, offset=10)
+        self.assertEqual(p1["notes_total"], 45)
+        self.assertEqual(len(p1["notes"]), 10)
+        self.assertTrue(p1["has_more"])
+        self.assertEqual(p2["offset"], 10)
+        self.assertNotEqual({n["path"] for n in p1["notes"]}, {n["path"] for n in p2["notes"]})
+
+        ui_p1 = self.srv.render_dashboard_page(self.conn, "owner", scope_filter="projects", search_query="PaginationKeyword", page=1)
+        ui_p2 = self.srv.render_dashboard_page(self.conn, "owner", scope_filter="projects", search_query="PaginationKeyword", page=2)
+        self.assertIn("Showing <strong>1–40</strong> of <strong>45</strong> pages", ui_p1)
+        self.assertIn("page=2", ui_p1)
+        self.assertIn("Showing <strong>41–45</strong> of <strong>45</strong> pages", ui_p2)
+        self.assertIn("page=1", ui_p2)
+
+        # 4. op_recent_notes, op_check_links (broken links + orphans), and op_archive_note (.trash + broken_backlinks)
+        self.srv.op_write_note(
+            self.conn, "claude", path="projects/hygiene/hub.md",
+            content="# Hub\n\nSee [[target]] and [[does-not-exist]].\n", scope="projects/hygiene", tags=["hygiene"],
+        )
+        self.srv.op_write_note(
+            self.conn, "claude", path="projects/hygiene/target.md",
+            content="# Target\n\nLinked from hub.\n", scope="projects/hygiene",
+        )
+        self.srv.op_write_note(
+            self.conn, "claude", path="projects/hygiene/orphan.md",
+            content="# Orphan\n\nNo links in or out.\n", scope="projects/hygiene",
+        )
+        recent = self.srv.call_mcp_tool(self.conn, "claude", "memory_recent", {"scope": "projects/hygiene", "limit": 5})
+        self.assertEqual(recent["count"], 3)
+        tags_res = self.srv.call_mcp_tool(self.conn, "claude", "memory_list_tags", {"scope": "projects/hygiene"})
+        self.assertTrue(any(t["tag"] == "hygiene" for t in tags_res["tags"]))
+
+        links_res = self.srv.call_mcp_tool(self.conn, "claude", "memory_check_links", {"scope": "projects/hygiene"})
+        self.assertEqual(links_res["broken_links_total"], 1)
+        self.assertEqual(links_res["broken_links"][0]["target_slug"], "does-not-exist")
+        self.assertIn("projects/hygiene/orphan.md", links_res["orphan_notes"])
+        self.assertNotIn("projects/hygiene/target.md", links_res["orphan_notes"])
+
+        # Archiving outside writable scope is forbidden
+        self.srv.op_write_note(self.conn, "claude", path="agents/claude/only-claude.md", content="# Private\n", scope="agents/claude")
+        with self.assertRaises(self.srv.MemoryPermissionError):
+            self.srv.op_archive_note(self.conn, "chatgpt", path="agents/claude/only-claude.md")
+        # Archiving target.md moves it to .trash/YYYY-MM-DD/..., removes from index, and reports hub.md as broken_backlinks
+        arch = self.srv.call_mcp_tool(
+            self.conn, "claude", "memory_archive_note", {"path": "projects/hygiene/target.md", "reason": "Merged"}
+        )
+        self.assertEqual(arch["status"], "archived")
+        self.assertTrue(str(arch["archived_to"]).startswith(".trash/"))
+        self.assertIn("projects/hygiene/hub.md", arch["broken_backlinks"])
+        self.assertFalse((self.vault_dir / "projects/hygiene/target.md").exists())
+        self.assertTrue((self.vault_dir / str(arch["archived_to"])).is_file())
+        with self.assertRaises(self.srv.MemoryError):
+            self.srv.op_read_note(self.conn, "projects/hygiene/target.md")
+        # Direct access to .trash is refused
+        with self.assertRaises(self.srv.MemoryPermissionError):
+            self.srv.normalize_note_path(str(arch["archived_to"]))
+
+        # 5. Live HTTP: gzip compression, Vary header, gzip;q=0 opt-out, /api/v1/recent, /api/v1/check-links, POST /api/v1/archive
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), self.srv.MemoryHTTPHandler)
+        httpd.db = self.conn  # type: ignore[attr-defined]
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            sess_tok = self.srv._mint_web_session(self.conn, "owner@example.com")
+            req_gz = urllib.request.Request(
+                f"{base}/?scope=projects&q=PaginationKeyword&page=2",
+                headers={
+                    "Cookie": f"__Host-vyn_memory_token={sess_tok}",
+                    "Accept-Encoding": "gzip, deflate",
+                },
+            )
+            with urllib.request.urlopen(req_gz) as r_gz:
+                self.assertEqual(r_gz.headers.get("Content-Encoding"), "gzip")
+                self.assertEqual(r_gz.headers.get("Vary"), "Accept-Encoding")
+                raw_gz = r_gz.read()
+                decoded_html = gzip_mod.decompress(raw_gz).decode("utf-8")
+                self.assertIn("Showing <strong>41–45</strong> of <strong>45</strong> pages", decoded_html)
+
+            req_nogz = urllib.request.Request(
+                f"{base}/?scope=projects&q=PaginationKeyword&page=1",
+                headers={
+                    "Cookie": f"__Host-vyn_memory_token={sess_tok}",
+                    "Accept-Encoding": "gzip;q=0",
+                },
+            )
+            with urllib.request.urlopen(req_nogz) as r_nogz:
+                self.assertIsNone(r_nogz.headers.get("Content-Encoding"))
+                self.assertEqual(r_nogz.headers.get("Vary"), "Accept-Encoding")
+                self.assertIn("Showing <strong>1–40</strong> of <strong>45</strong> pages", r_nogz.read().decode("utf-8"))
+
+            auth_h = {"Authorization": f"Bearer {self.env_patch['MEMORY_CLAUDE_TOKEN']}"}
+            with urllib.request.urlopen(urllib.request.Request(f"{base}/api/v1/recent?scope=projects/hygiene&limit=5", headers=auth_h)) as r_rec:
+                rec_data = json.loads(r_rec.read().decode("utf-8"))
+                self.assertEqual(rec_data["count"], 2)
+            with urllib.request.urlopen(urllib.request.Request(f"{base}/api/v1/check-links?scope=projects/hygiene", headers=auth_h)) as r_chk:
+                chk_data = json.loads(r_chk.read().decode("utf-8"))
+                self.assertEqual(chk_data["broken_links_total"], 2)  # does-not-exist + newly archived target
+            req_arch = urllib.request.Request(
+                f"{base}/api/v1/archive",
+                data=json.dumps({"path": "projects/hygiene/orphan.md", "reason": "Cleanup"}).encode("utf-8"),
+                method="POST",
+                headers={**auth_h, "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_arch) as r_arch:
+                arch_http = json.loads(r_arch.read().decode("utf-8"))
+                self.assertEqual(arch_http["status"], "archived")
+                self.assertEqual(arch_http["broken_backlinks"], [])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
