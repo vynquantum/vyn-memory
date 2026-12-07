@@ -693,6 +693,28 @@ def ensure_schema_migrations(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE oauth_tokens ADD COLUMN last_used REAL NOT NULL DEFAULT 0")
     if "parent" not in {r["name"] for r in conn.execute("PRAGMA table_info(oauth_codes)").fetchall()}:
         conn.execute("ALTER TABLE oauth_codes ADD COLUMN parent TEXT NOT NULL DEFAULT ''")
+    fts_count = conn.execute("SELECT COUNT(*) FROM notes_fts").fetchone()[0]
+    notes_count = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+    notes_fts_misaligned = (
+        fts_count != notes_count
+        or conn.execute(
+            "SELECT 1 FROM notes n LEFT JOIN notes_fts f ON f.rowid = n.rowid "
+            "WHERE f.rowid IS NULL OR f.path != n.path LIMIT 1"
+        ).fetchone()
+        is not None
+    )
+    if notes_fts_misaligned:
+        conn.execute("DELETE FROM notes_fts")
+        for n in conn.execute("SELECT rowid, path, scope, title, summary, tags, body FROM notes").fetchall():
+            try:
+                tag_list = json.loads(n["tags"] or "[]")
+                tags_text = " ".join(str(t) for t in tag_list) if isinstance(tag_list, list) else str(n["tags"] or "")
+            except Exception:
+                tags_text = str(n["tags"] or "")
+            conn.execute(
+                "INSERT INTO notes_fts(rowid, path, scope, title, summary, tags, body) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (n["rowid"], n["path"], n["scope"], n["title"], n["summary"], tags_text, n["body"]),
+            )
     conn.commit()
 
 
@@ -1361,10 +1383,11 @@ def index_note_row(
         """,
         (rel_path, scope, title, summary, tags_json, int(sort_order), book_order, body, updated_by, updated_at, sha256),
     )
-    conn.execute("DELETE FROM notes_fts WHERE path = ?", (rel_path,))
+    note_rowid = conn.execute("SELECT rowid FROM notes WHERE path = ?", (rel_path,)).fetchone()[0]
+    conn.execute("DELETE FROM notes_fts WHERE rowid = ?", (note_rowid,))
     conn.execute(
-        "INSERT INTO notes_fts(path, scope, title, summary, tags, body) VALUES (?, ?, ?, ?, ?, ?)",
-        (rel_path, scope, title, summary, " ".join(tags), body),
+        "INSERT INTO notes_fts(rowid, path, scope, title, summary, tags, body) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (note_rowid, rel_path, scope, title, summary, " ".join(tags), body),
     )
     conn.execute("DELETE FROM note_links WHERE source_path = ?", (rel_path,))
     for target_slug, rel_type in extract_wikilinks_with_relations(body):
@@ -1378,6 +1401,17 @@ def index_note_row(
             "INSERT INTO note_observations(source_path, category, observation, tags, line_num) VALUES (?, ?, ?, ?, ?)",
             (rel_path, str(obs["category"]), str(obs["observation"]), json.dumps(obs["tags"]), int(obs["line_num"])),
         )
+
+
+def _delete_note_index_rows(conn: sqlite3.Connection, rel_path: str) -> None:
+    row = conn.execute("SELECT rowid FROM notes WHERE path = ?", (rel_path,)).fetchone()
+    if row is not None:
+        conn.execute("DELETE FROM notes_fts WHERE rowid = ?", (row[0],))
+    else:
+        conn.execute("DELETE FROM notes_fts WHERE path = ?", (rel_path,))
+    conn.execute("DELETE FROM notes WHERE path = ?", (rel_path,))
+    conn.execute("DELETE FROM note_links WHERE source_path = ?", (rel_path,))
+    conn.execute("DELETE FROM note_observations WHERE source_path = ?", (rel_path,))
 
 
 def infer_vault_scope(rel_path: str) -> str:
@@ -1558,10 +1592,7 @@ def sync_vault_notes(conn: sqlite3.Connection) -> None:
         for old_path in db_hashes:
             if old_path not in seen:
                 _VAULT_STAT_CACHE.pop(old_path, None)
-                conn.execute("DELETE FROM notes WHERE path = ?", (old_path,))
-                conn.execute("DELETE FROM notes_fts WHERE path = ?", (old_path,))
-                conn.execute("DELETE FROM note_links WHERE source_path = ?", (old_path,))
-                conn.execute("DELETE FROM note_observations WHERE source_path = ?", (old_path,))
+                _delete_note_index_rows(conn, old_path)
                 dirty = True
         if dirty:
             conn.commit()
@@ -2324,10 +2355,7 @@ def op_archive_note(conn: sqlite3.Connection, actor: str, *, path: str, reason: 
             os.close(dfd)
 
         _VAULT_STAT_CACHE.pop(rel, None)
-        conn.execute("DELETE FROM notes WHERE path = ?", (rel,))
-        conn.execute("DELETE FROM notes_fts WHERE path = ?", (rel,))
-        conn.execute("DELETE FROM note_links WHERE source_path = ?", (rel,))
-        conn.execute("DELETE FROM note_observations WHERE source_path = ?", (rel,))
+        _delete_note_index_rows(conn, rel)
         conn.commit()
         refresh_human_dashboards(conn, facts=False)
         trash_rel = "/".join([*trash_dirs, dst_leaf])
@@ -2981,7 +3009,7 @@ def op_search(
 
             sql_notes_where = """
                 FROM notes_fts
-                JOIN notes n ON n.path = notes_fts.path
+                JOIN notes n ON n.rowid = notes_fts.rowid
                 WHERE notes_fts MATCH ?
             """
             params_n: list[object] = [fts_q]

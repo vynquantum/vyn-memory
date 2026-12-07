@@ -2659,6 +2659,62 @@ class TestVynMemory(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_notes_fts_rowid_migration_and_sync(self) -> None:
+        # Write a note, then deliberately misalign notes_fts.rowid like a legacy DB
+        self.srv.op_write_note(
+            self.conn,
+            "claude",
+            path="shared/fts-rowid-test.md",
+            title="Rowid Sync Note",
+            content="Initial unique token xylophonealpha.\n",
+            mode="replace",
+            tags=["fts", "rowid"],
+        )
+        note_row = self.conn.execute(
+            "SELECT rowid FROM notes WHERE path = ?", ("shared/fts-rowid-test.md",)
+        ).fetchone()
+        self.assertIsNotNone(note_row)
+        note_rowid = note_row["rowid"]
+
+        # Simulate legacy DB where notes_fts had an unrelated rowid
+        with self.srv.DB_LOCK:
+            self.conn.execute("DELETE FROM notes_fts")
+            self.conn.execute(
+                "INSERT INTO notes_fts(rowid, path, scope, title, summary, tags, body) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (note_rowid + 500, "shared/fts-rowid-test.md", "shared", "Rowid Sync Note", "", "fts rowid", "Initial unique token xylophonealpha.\n"),
+            )
+            self.conn.commit()
+            self.srv.ensure_schema_migrations(self.conn)
+
+        fts_row = self.conn.execute(
+            "SELECT rowid, path FROM notes_fts WHERE path = ?", ("shared/fts-rowid-test.md",)
+        ).fetchone()
+        self.assertEqual(fts_row["rowid"], note_rowid)
+
+        found = self.srv.op_search(self.conn, query="xylophonealpha")
+        self.assertEqual([n["path"] for n in found["notes"]], ["shared/fts-rowid-test.md"])
+
+        # Update note -> old token gone, new token searchable, rowid still aligned
+        self.srv.op_write_note(
+            self.conn,
+            "claude",
+            path="shared/fts-rowid-test.md",
+            title="Rowid Sync Note Updated",
+            content="Updated unique token zephyrbeta.\n",
+            mode="replace",
+            tags=["fts"],
+        )
+        self.assertEqual(self.srv.op_search(self.conn, query="xylophonealpha")["notes"], [])
+        found2 = self.srv.op_search(self.conn, query="zephyrbeta")
+        self.assertEqual([n["path"] for n in found2["notes"]], ["shared/fts-rowid-test.md"])
+
+        # Archive note -> removed from notes and notes_fts cleanly
+        self.srv.op_archive_note(self.conn, "claude", path="shared/fts-rowid-test.md", reason="done")
+        self.assertEqual(self.srv.op_search(self.conn, query="zephyrbeta")["notes"], [])
+        self.assertIsNone(
+            self.conn.execute("SELECT rowid FROM notes_fts WHERE rowid = ?", (note_rowid,)).fetchone()
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
