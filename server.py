@@ -44,7 +44,7 @@ import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 import zipfile
 import zlib
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from zoneinfo import ZoneInfo
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -301,12 +301,16 @@ def resolve_actor_from_token(
                 "SELECT actor, parent, last_used, expires_at FROM oauth_tokens WHERE token_hash = ?",
                 (tok_hash,),
             ).fetchone()
-            if row and now_ts - row["last_used"] > 300:  # for the Connected apps page; at most one write per 5 min
+            valid = bool(row and row["expires_at"] > now_ts and oauth_parent_valid(str(row["parent"]), str(row["actor"])))
+            if valid and now_ts - row["last_used"] > 300:  # for the Connected apps page; at most one write per 5 min
                 db.execute("UPDATE oauth_tokens SET last_used = ? WHERE token_hash = ?", (now_ts, tok_hash))
                 db.commit()
-        if row and row["expires_at"] > now_ts and oauth_parent_valid(str(row["parent"]), str(row["actor"])):
+        if valid:
             stored_actor = str(row["actor"])
-            return normalize_actor(stored_actor, subagent if stored_actor == "hermes" else None)
+            return normalize_actor(
+                stored_actor,
+                subagent if (stored_actor == "hermes" or stored_actor.startswith("hermes/")) else None,
+            )
     return None
 
 
@@ -367,6 +371,8 @@ def _normalize_scope_once(raw_scope: str | None) -> str:
     lower = apply_scope_aliases(s.lower())
     if lower == "personal" or lower.startswith("personal/"):
         raise MemoryPermissionError("Scope 'personal' is strictly private and never accessible via vyn-memory.")
+    if lower in ("agents", "agent"):
+        return "agents"
     if lower.startswith("hermes/"):
         prof = hermes_profile(slugify_segment(lower.split("/", 1)[1]).lower())
         if prof:
@@ -469,12 +475,16 @@ def normalize_note_path(
     if not cleaned:
         raise MemoryError("Note path is required")
     parts = [p for p in cleaned.split("/") if p and p != "."]
+    if not parts:
+        raise MemoryError("Note path is required")
     if any(p == ".." for p in parts):
         raise MemoryError("Relative parent traversal ('..') is not allowed")
     if parts[0].lower() == "memory" and len(parts) > 1:
         # Transparently strip legacy 'memory/' prefix so old links resolve cleanly
         parts = parts[1:]
     parts = [p for p in apply_scope_aliases("/".join(parts)).split("/") if p]
+    if not parts:
+        raise MemoryError("Note path is required")
     if parts[0].lower() in SKIP_VAULT_TOP_DIRS:
         raise MemoryPermissionError(f"Directory {parts[0]!r} is not accessible via vyn-memory")
     top = parts[0].lower()
@@ -765,12 +775,20 @@ def atomic_write_bytes(target: Path, raw_bytes: bytes, *, allow_root_dashboard: 
     *dirs, leaf = safe_target.relative_to(VAULT_DIR.resolve()).parts
     dfd = _vault_dir_fd(dirs, create=True)
     tmp = f".{leaf}.{secrets.token_hex(4)}.tmp"
+    created = False
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dfd)
+        created = True
         with os.fdopen(fd, "wb") as fh:
             fh.write(raw_bytes)
         os.replace(tmp, leaf, src_dir_fd=dfd, dst_dir_fd=dfd)
+        created = False
     finally:
+        if created:
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except OSError:
+                pass
         os.close(dfd)
     return safe_target
 
@@ -779,8 +797,8 @@ def atomic_write_text(target: Path, text: str, *, allow_root_dashboard: bool = F
     atomic_write_bytes(target, text.encode("utf-8"), allow_root_dashboard=allow_root_dashboard)
 
 
-def read_vault_file(rel: str) -> tuple[bytes, os.stat_result]:
-    """Read VAULT_DIR/rel as a regular single-link file, without following any symlink."""
+def open_vault_file(rel: str) -> tuple[object, os.stat_result]:
+    """Open VAULT_DIR/rel as a regular single-link binary file without following any symlink."""
     *dirs, leaf = [p for p in rel.split("/") if p] or [""]
     if leaf in ("", ".", ".."):
         raise MemoryPermissionError("Invalid vault path")
@@ -791,10 +809,30 @@ def read_vault_file(rel: str) -> tuple[bytes, os.stat_result]:
         raise MemoryPermissionError("Vault path is not a plain file inside the vault") from exc
     finally:
         os.close(dfd)
-    with os.fdopen(fd, "rb") as fh:
+    fh = os.fdopen(fd, "rb")
+    try:
         st = os.fstat(fh.fileno())
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             raise MemoryPermissionError("Vault path is not a plain file inside the vault")
+    except Exception:
+        fh.close()
+        raise
+    return fh, st
+
+
+def assert_plain_vault_file(rel: str) -> os.stat_result:
+    """Verify VAULT_DIR/rel is a regular single-link file without reading its contents."""
+    fh, st = open_vault_file(rel)
+    fh.close()
+    return st
+
+
+def read_vault_file(rel: str, *, max_bytes: int | None = None) -> tuple[bytes, os.stat_result]:
+    """Read VAULT_DIR/rel as a regular single-link file, without following any symlink."""
+    fh, st = open_vault_file(rel)
+    with fh:
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise MemoryPayloadTooLargeError(f"Vault file exceeds maximum size of {max_bytes} bytes")
         return fh.read(), st
 
 
@@ -1074,27 +1112,60 @@ def _clean_frontmatter_scalar(val: object) -> str:
     return re.sub(r"[\r\n]+", " ", str(val)).replace("---", "- - -").strip()
 
 
+def _unquote_yaml_scalar(val: str) -> str:
+    s = val.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        return s[1:-1]
+    return s
+
+
+_FM_RE = re.compile(r"^---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)", re.S)
+_FM_EMPTY_RE = re.compile(r"^---[ \t]*\n---[ \t]*(?:\n|$)")
+_WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)((?:[|#][^\]]*)?)\]\]")
+
+
 def parse_frontmatter(raw: str) -> tuple[dict[str, object], str]:
     raw = raw.removeprefix("\ufeff").replace("\r\n", "\n")  # Windows editors: BOM and CRLF
-    if not raw.startswith("---\n"):
+    m_empty = _FM_EMPTY_RE.match(raw)
+    if m_empty:
+        return {}, raw[m_empty.end() :].lstrip("\n")
+    m = _FM_RE.match(raw)
+    if not m:
         return {}, raw
-    end = raw.find("\n---\n", 4)
-    if end == -1:
-        return {}, raw
-    meta_text = raw[4:end]
-    body = raw[end + 5 :].lstrip("\n")
+    meta_text = m.group(1)
+    body = raw[m.end() :].lstrip("\n")
     meta: dict[str, object] = {}
+    current_list_key: str | None = None
     for line in meta_text.splitlines():
+        if current_list_key is not None:
+            m_item = re.match(r"^[ \t]+-[ \t]+(.*)$", line)
+            if m_item:
+                item = _unquote_yaml_scalar(m_item.group(1))
+                if item:
+                    existing = meta.get(current_list_key)
+                    if isinstance(existing, list):
+                        existing.append(item)
+                    else:
+                        meta[current_list_key] = [item]
+                continue
+            if not line.strip():
+                continue
+            current_list_key = None
         if ":" not in line:
             continue
         k, v = line.split(":", 1)
         key = k.strip()
+        if not key or key.startswith("-"):
+            continue
         val = v.strip()
-        if val.startswith("[") and val.endswith("]"):
-            items = [x.strip().strip("'\"") for x in val[1:-1].split(",") if x.strip()]
+        if val == "":
+            meta[key] = ""
+            current_list_key = key
+        elif val.startswith("[") and val.endswith("]"):
+            items = [_unquote_yaml_scalar(x) for x in val[1:-1].split(",") if _unquote_yaml_scalar(x)]
             meta[key] = items
         else:
-            meta[key] = val.strip("'\"")
+            meta[key] = _unquote_yaml_scalar(val)
     return meta, body
 
 
@@ -1113,6 +1184,8 @@ def format_frontmatter(meta: dict[str, object], body: str) -> str:
             lines.append(f"{safe_key}: [{', '.join(cleaned_items)}]")
         else:
             safe = _clean_frontmatter_scalar(val)
+            if safe and ((safe.startswith("[") and safe.endswith("]")) or (safe[0] in ("'", '"') and safe[-1] == safe[0])):
+                safe = '"' + safe.replace('"', "'") + '"' if safe[0] != '"' else "'" + safe.replace("'", '"') + "'"
             lines.append(f"{safe_key}: {safe}")
     lines.append("---")
     lines.append("")
@@ -1130,7 +1203,7 @@ def extract_wikilinks_with_relations(text: str) -> list[tuple[str, str]]:
             target = rel_match.group(2).strip().removeprefix("memory/")
             if target:
                 found[target.lower()] = rel_type
-    for match in re.finditer(r"\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]", text):
+    for match in _WIKILINK_RE.finditer(text):
         target = match.group(1).strip().removeprefix("memory/")
         if target and target.lower() not in found:
             found[target.lower()] = "links_to"
@@ -1222,21 +1295,30 @@ def folder_positions(conn: sqlite3.Connection) -> dict[str, tuple[int, int]]:
     00-* map note. (1, n): else the n-th folder whose 00-* note a 00-START-HERE note links to. Folders with
     neither sort after these (see note_sort_key). Order numbers are never compared across folders."""
     pos: dict[str, tuple[int, int]] = {}
-    for r in conn.execute("SELECT path, book_order FROM notes WHERE book_order IS NOT NULL ORDER BY path").fetchall():
-        if Path(r["path"]).name.lower().startswith("00-"):
-            pos.setdefault(_note_folder(r["path"]), (0, int(r["book_order"])))
     names: dict[str, str] = {}
-    for (pth,) in conn.execute("SELECT path FROM notes ORDER BY path").fetchall():
+    start_here_paths: list[str] = []
+    for r in conn.execute("SELECT path, book_order FROM notes ORDER BY path").fetchall():
+        pth = str(r["path"])
+        low_name = Path(pth).name.lower()
+        if r["book_order"] is not None and low_name.startswith("00-"):
+            pos.setdefault(_note_folder(pth), (0, int(r["book_order"])))
         low = pth.lower().removesuffix(".md")
         names.setdefault(low, pth)
         names.setdefault(low.rsplit("/", 1)[-1], pth)
-    n = 0
-    for r in conn.execute("SELECT body FROM notes WHERE lower(path) LIKE '%00-start-here.md' ORDER BY path").fetchall():
-        for m in _WIKILINK_RE.finditer(r["body"]):
-            hit = names.get(m.group(1).strip().removeprefix("memory/").lower().removesuffix(".md"))
-            if hit and Path(hit).name.lower().startswith("00-") and _note_folder(hit) not in pos:
-                pos[_note_folder(hit)] = (1, n)
-                n += 1
+        if pth.lower().endswith("00-start-here.md"):
+            start_here_paths.append(pth)
+    if start_here_paths:
+        ph = ",".join("?" for _ in start_here_paths)
+        n = 0
+        for r in conn.execute(
+            f"SELECT body FROM notes WHERE path IN ({ph}) ORDER BY path",
+            tuple(start_here_paths),
+        ).fetchall():
+            for m in _WIKILINK_RE.finditer(r["body"]):
+                hit = names.get(m.group(1).strip().removeprefix("memory/").lower().removesuffix(".md"))
+                if hit and Path(hit).name.lower().startswith("00-") and _note_folder(hit) not in pos:
+                    pos[_note_folder(hit)] = (1, n)
+                    n += 1
     return pos
 
 
@@ -1298,7 +1380,7 @@ def index_note_row(
         )
 
 
-def infer_vault_scope(rel_path: str, meta: dict[str, object] | None = None) -> str:
+def infer_vault_scope(rel_path: str) -> str:
     """Derive scope strictly from the canonical vault directory path (never trust frontmatter scope overrides)."""
     parts = [p.lower() for p in apply_scope_aliases(rel_path).split("/") if p]
     if not parts:
@@ -1312,7 +1394,7 @@ def infer_vault_scope(rel_path: str, meta: dict[str, object] | None = None) -> s
         return f"projects/{slugify_segment(parts[1])}"
     if top == "agents":
         if len(parts) >= 2 and parts[1] in valid_agent_scope_names():
-            return f"agents/{parts[1]}"
+            return f"agents/{HERMES_ALIASES.get(parts[1], parts[1])}"
         return "agents/hermes"
     if top in AREAS:
         return "/".join(slugify_segment(p).lower() for p in parts[: area_scope_depth(parts)])
@@ -1350,11 +1432,11 @@ def one_vault_scan(fn):
             return fn(conn, *args, **kwargs)
         with DB_LOCK:
             sync_vault_notes(conn)
-            token = _VAULT_SCANNED.set(True)
-            try:
-                return fn(conn, *args, **kwargs)
-            finally:
-                _VAULT_SCANNED.reset(token)
+        token = _VAULT_SCANNED.set(True)
+        try:
+            return fn(conn, *args, **kwargs)
+        finally:
+            _VAULT_SCANNED.reset(token)
 
     return wrapper
 
@@ -1372,235 +1454,242 @@ def sync_vault_notes(conn: sqlite3.Connection) -> None:
     db_hashes = {str(r["path"]): str(r["sha256"]) for r in conn.execute("SELECT path, sha256 FROM notes").fetchall()}
     seen: set[str] = set()
     dirty = False
-    for root_str, dirs, files in os.walk(VAULT_DIR, followlinks=False):
-        root_path = Path(root_str)
-        try:
-            rel_dir = root_path.relative_to(VAULT_DIR)
-        except ValueError:
-            dirs[:] = []
-            continue
-        # Prune skipped top-level directories, hidden directories, and any symlinked directories immediately
-        filtered_dirs: list[str] = []
-        for d in sorted(dirs):
-            if d.startswith("."):
-                continue
-            if rel_dir == Path(".") and d.lower() in SKIP_VAULT_TOP_DIRS:
-                continue
-            d_path = root_path / d
-            if d_path.is_symlink():
-                continue
+    try:
+        for root_str, dirs, files in os.walk(VAULT_DIR, followlinks=False):
+            root_path = Path(root_str)
             try:
-                if not inside(os.path.realpath(d_path)):
+                rel_dir = root_path.relative_to(VAULT_DIR)
+                dir_real = os.path.realpath(root_path)
+            except (ValueError, OSError):
+                dirs[:] = []
+                continue
+            if not inside(dir_real):
+                dirs[:] = []
+                continue
+            # Prune skipped top-level directories, hidden directories, and any symlinked directories immediately
+            filtered_dirs: list[str] = []
+            for d in sorted(dirs):
+                if d.startswith("."):
                     continue
-            except OSError:
-                continue
-            filtered_dirs.append(d)
-        dirs[:] = filtered_dirs
+                if rel_dir == Path(".") and d.lower() in SKIP_VAULT_TOP_DIRS:
+                    continue
+                d_path = root_path / d
+                if d_path.is_symlink():
+                    continue
+                try:
+                    if not inside(os.path.realpath(d_path)):
+                        continue
+                except OSError:
+                    continue
+                filtered_dirs.append(d)
+            dirs[:] = filtered_dirs
 
-        for fname in sorted(files):
-            fname_low = fname.lower()
-            if not fname_low.endswith(SUPPORTED_VAULT_EXTENSIONS) or fname.startswith("."):
-                continue
-            file = root_path / fname
-            try:
-                st = file.lstat()
-            except OSError:
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                continue
-            try:
-                resolved_file = os.path.realpath(file)
+            for fname in sorted(files):
+                fname_low = fname.lower()
+                if not fname_low.endswith(SUPPORTED_VAULT_EXTENSIONS) or fname.startswith("."):
+                    continue
+                file = root_path / fname
+                try:
+                    st = file.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                resolved_file = os.path.join(dir_real, fname)
                 if not inside(resolved_file) or resolved_file == base:
                     continue
                 rel = Path(os.path.relpath(resolved_file, base)).as_posix()
-            except OSError:
-                continue
-            if not should_index_vault_file(rel):
-                continue
-            if not fname_low.endswith(".md") and st.st_size > MAX_BINARY_DOC_BYTES:
-                continue
-            seen.add(rel)
-            cached = _VAULT_STAT_CACHE.get(rel)
-            if cached and cached[0] == (st.st_ino, st.st_mtime_ns, st.st_size):
-                if db_hashes.get(rel) == cached[1]:
+                if not should_index_vault_file(rel):
                     continue
-            try:
-                data, st = read_vault_file(rel)
-            except (MemoryError, OSError):
-                seen.discard(rel)
-                continue
-            sha = hashlib.sha256(data).hexdigest()
-            _VAULT_STAT_CACHE[rel] = ((st.st_ino, st.st_mtime_ns, st.st_size), sha)
-            if db_hashes.get(rel) == sha:
-                continue
+                if st.st_size > MAX_BINARY_DOC_BYTES:
+                    continue
+                seen.add(rel)
+                cached = _VAULT_STAT_CACHE.get(rel)
+                if cached and cached[0] == (st.st_ino, st.st_mtime_ns, st.st_size):
+                    if db_hashes.get(rel) == cached[1]:
+                        continue
+                try:
+                    data, st = read_vault_file(rel, max_bytes=MAX_BINARY_DOC_BYTES)
+                except (MemoryError, OSError):
+                    seen.discard(rel)
+                    continue
+                sha = hashlib.sha256(data).hexdigest()
+                _VAULT_STAT_CACHE[rel] = ((st.st_ino, st.st_mtime_ns, st.st_size), sha)
+                if db_hashes.get(rel) == sha:
+                    continue
 
-            if fname_low.endswith(".md"):
-                meta, body = parse_frontmatter(data.decode("utf-8", errors="replace"))
-                scope = infer_vault_scope(rel, meta)
-                heading_match = re.search(r"^#\s+(.+)$", body, flags=re.M)
-                title = str(meta.get("title") or (heading_match.group(1).strip() if heading_match else file.stem))
-                summary = str(meta.get("summary") or meta.get("symptom") or "")
-                tags_raw = meta.get("tags")
-                tags = [str(x) for x in tags_raw] if isinstance(tags_raw, list) else []
-                if meta.get("type") and str(meta["type"]) not in tags:
-                    tags.append(str(meta["type"]))
-                updated_by = str(meta.get("updated_by") or meta.get("agent") or "owner")
-                updated_at = str(
-                    meta.get("updated_at")
-                    or meta.get("created")
-                    or datetime.fromtimestamp(st.st_mtime, LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
-                )
-                sort_order = _parse_sort_order(meta, rel)
-                book_order = _parse_book_order(meta)
-            else:
-                ext_tag = "docx" if fname_low.endswith(".docx") else "pdf"
-                if ext_tag == "docx":
-                    title, body = extract_docx_markdown(file, data)
+                if fname_low.endswith(".md"):
+                    meta, body = parse_frontmatter(data.decode("utf-8", errors="replace"))
+                    scope = infer_vault_scope(rel)
+                    heading_match = re.search(r"^#\s+(.+)$", body, flags=re.M)
+                    title = str(meta.get("title") or (heading_match.group(1).strip() if heading_match else file.stem))
+                    summary = str(meta.get("summary") or meta.get("symptom") or "")
+                    tags_raw = meta.get("tags")
+                    tags = [str(x) for x in tags_raw] if isinstance(tags_raw, list) else []
+                    if meta.get("type") and str(meta["type"]) not in tags:
+                        tags.append(str(meta["type"]))
+                    updated_by = str(meta.get("updated_by") or meta.get("agent") or "owner")
+                    updated_at = str(
+                        meta.get("updated_at")
+                        or meta.get("created")
+                        or datetime.fromtimestamp(st.st_mtime, LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
+                    )
+                    sort_order = _parse_sort_order(meta, rel)
+                    book_order = _parse_book_order(meta)
                 else:
-                    title, body = extract_pdf_markdown(file, data)
-                scope = infer_vault_scope(rel)
-                summary = f"{ext_tag.upper()} document ({st.st_size / 1024:.1f} KB)"
-                tags = [ext_tag, "binary-doc"]
-                updated_by = "owner"
-                updated_at = datetime.fromtimestamp(st.st_mtime, LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
-                sort_order = _parse_sort_order({}, rel)
-                book_order = None
+                    ext_tag = "docx" if fname_low.endswith(".docx") else "pdf"
+                    if ext_tag == "docx":
+                        title, body = extract_docx_markdown(file, data)
+                    else:
+                        title, body = extract_pdf_markdown(file, data)
+                    scope = infer_vault_scope(rel)
+                    summary = f"{ext_tag.upper()} document ({st.st_size / 1024:.1f} KB)"
+                    tags = [ext_tag, "binary-doc"]
+                    updated_by = "owner"
+                    updated_at = datetime.fromtimestamp(st.st_mtime, LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
+                    sort_order = _parse_sort_order({}, rel)
+                    book_order = None
 
-            index_note_row(
-                conn, rel, scope, title, summary, tags, body, updated_by, updated_at, sha, sort_order=sort_order, book_order=book_order
-            )
-            dirty = True
+                index_note_row(
+                    conn, rel, scope, title, summary, tags, body, updated_by, updated_at, sha, sort_order=sort_order, book_order=book_order
+                )
+                dirty = True
 
-    for old_path in db_hashes:
-        if old_path not in seen:
-            _VAULT_STAT_CACHE.pop(old_path, None)
-            conn.execute("DELETE FROM notes WHERE path = ?", (old_path,))
-            conn.execute("DELETE FROM notes_fts WHERE path = ?", (old_path,))
-            conn.execute("DELETE FROM note_links WHERE source_path = ?", (old_path,))
-            conn.execute("DELETE FROM note_observations WHERE source_path = ?", (old_path,))
-            dirty = True
-    if dirty:
-        conn.commit()
+        for old_path in db_hashes:
+            if old_path not in seen:
+                _VAULT_STAT_CACHE.pop(old_path, None)
+                conn.execute("DELETE FROM notes WHERE path = ?", (old_path,))
+                conn.execute("DELETE FROM notes_fts WHERE path = ?", (old_path,))
+                conn.execute("DELETE FROM note_links WHERE source_path = ?", (old_path,))
+                conn.execute("DELETE FROM note_observations WHERE source_path = ?", (old_path,))
+                dirty = True
+        if dirty:
+            conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
 
 
-def refresh_human_dashboards(conn: sqlite3.Connection) -> None:
-    """Write 00-AI-Memory-Snapshot.md and INDEX.md in the root Obsidian vault."""
+def refresh_human_dashboards(conn: sqlite3.Connection, *, facts: bool = True, notes: bool = True) -> None:
+    """Write 00-AI-Memory-Snapshot.md and/or INDEX.md in the root Obsidian vault."""
     VAULT_DIR.mkdir(parents=True, exist_ok=True)
-    active_facts = conn.execute(
-        "SELECT * FROM facts WHERE status = 'active' ORDER BY scope ASC, category ASC, id DESC"
-    ).fetchall()
-    invalid_facts = conn.execute(
-        "SELECT * FROM facts WHERE status != 'active' ORDER BY updated_at DESC, id DESC LIMIT 50"
-    ).fetchall()
-    notes = conn.execute(
-        "SELECT path, scope, title, summary, tags, sort_order, updated_by, updated_at FROM notes ORDER BY scope ASC, path ASC"
-    ).fetchall()
-    positions = folder_positions(conn)
-    notes = sorted(notes, key=lambda r: (r["scope"], note_sort_key(r["path"], r["sort_order"], positions)))
-
-    snap_lines = [
-        "---",
-        "title: AI-to-AI Memory Snapshot",
-        "type: memory-snapshot",
-        f"updated_at: {now_local()}",
-        "---",
-        "",
-        "# AI-to-AI Memory Snapshot (Valid & Invalid Temporal Facts)",
-        "",
-        "> Auto-generated from the live SQLite temporal fact store (`memory.db`).",
-        "> Every agent (`claude`, `chatgpt`, `hermes/<sub-agent>`, `antigravity`) can **read** all scopes across the unified vault.",
-        f"> {', '.join(f'`{s}`' for s in OPEN_SCOPES)} are writable by all agents; `agents/<name>` is writable only by `<name>`.",
-        "",
-        "## ✅ Active (Valid) Facts",
-        "",
-    ]
-    if not active_facts:
-        snap_lines.append("_No active AI-to-AI facts recorded yet._")
-        snap_lines.append("")
-    else:
-        by_scope: dict[str, list[sqlite3.Row]] = {}
-        for row in active_facts:
-            by_scope.setdefault(row["scope"], []).append(row)
-        for scope, rows in by_scope.items():
-            snap_lines.append(f"### Scope: `{scope}`")
+    if facts:
+        active_facts = conn.execute(
+            "SELECT * FROM facts WHERE status = 'active' ORDER BY scope ASC, category ASC, id DESC"
+        ).fetchall()
+        invalid_facts = conn.execute(
+            "SELECT * FROM facts WHERE status != 'active' ORDER BY updated_at DESC, id DESC LIMIT 50"
+        ).fetchall()
+        snap_lines = [
+            "---",
+            "title: AI-to-AI Memory Snapshot",
+            "type: memory-snapshot",
+            f"updated_at: {now_local()}",
+            "---",
+            "",
+            "# AI-to-AI Memory Snapshot (Valid & Invalid Temporal Facts)",
+            "",
+            "> Auto-generated from the live SQLite temporal fact store (`memory.db`).",
+            "> Every agent (`claude`, `chatgpt`, `hermes/<sub-agent>`, `antigravity`) can **read** all scopes across the unified vault.",
+            f"> {', '.join(f'`{s}`' for s in OPEN_SCOPES)} are writable by all agents; `agents/<name>` is writable only by `<name>`.",
+            "",
+            "## ✅ Active (Valid) Facts",
+            "",
+        ]
+        if not active_facts:
+            snap_lines.append("_No active AI-to-AI facts recorded yet._")
             snap_lines.append("")
-            for r in rows:
-                subj = f"**[{r['subject']}]** " if r["subject"] else ""
+        else:
+            by_scope: dict[str, list[sqlite3.Row]] = {}
+            for row in active_facts:
+                by_scope.setdefault(row["scope"], []).append(row)
+            for scope, rows in by_scope.items():
+                snap_lines.append(f"### Scope: `{scope}`")
+                snap_lines.append("")
+                for r in rows:
+                    subj = f"**[{r['subject']}]** " if r["subject"] else ""
+                    snap_lines.append(
+                        f"- `#{r['id']}` **[VALID]** ({r['category']}) {subj}{r['fact']} "
+                        f"— *by `{r['author']}` (valid from {r['valid_from']})*"
+                    )
+                snap_lines.append("")
+
+        if invalid_facts:
+            snap_lines.append("## ❌ Invalidated & Superseded History (Temporal Audit Trail)")
+            snap_lines.append("")
+            for r in invalid_facts:
+                subj = f"[{r['subject']}] " if r["subject"] else ""
+                state_label = "SUPERSEDED" if r["status"] == "superseded" else "INVALIDATED"
+                repl = f" → superseded by `#{r['superseded_by']}`" if r["superseded_by"] else ""
+                reason = f" — reason: *{r['invalidated_reason']}*" if r["invalidated_reason"] else ""
+                by_who = f" by `{r['invalidated_by']}`" if r["invalidated_by"] else ""
                 snap_lines.append(
-                    f"- `#{r['id']}` **[VALID]** ({r['category']}) {subj}{r['fact']} "
-                    f"— *by `{r['author']}` (valid from {r['valid_from']})*"
+                    f"- ~~`#{r['id']}` [{r['scope']}] ({r['category']}) {subj}{r['fact']}~~ "
+                    f"**[{state_label}]** *(valid {r['valid_from']} → {r['valid_until'] or r['updated_at']}{by_who}{repl}{reason})*"
                 )
             snap_lines.append("")
 
-    if invalid_facts:
-        snap_lines.append("## ❌ Invalidated & Superseded History (Temporal Audit Trail)")
-        snap_lines.append("")
-        for r in invalid_facts:
-            subj = f"[{r['subject']}] " if r["subject"] else ""
-            state_label = "SUPERSEDED" if r["status"] == "superseded" else "INVALIDATED"
-            repl = f" → superseded by `#{r['superseded_by']}`" if r["superseded_by"] else ""
-            reason = f" — reason: *{r['invalidated_reason']}*" if r["invalidated_reason"] else ""
-            by_who = f" by `{r['invalidated_by']}`" if r["invalidated_by"] else ""
-            snap_lines.append(
-                f"- ~~`#{r['id']}` [{r['scope']}] ({r['category']}) {subj}{r['fact']}~~ "
-                f"**[{state_label}]** *(valid {r['valid_from']} → {r['valid_until'] or r['updated_at']}{by_who}{repl}{reason})*"
-            )
-        snap_lines.append("")
+        snap_text = "\n".join(snap_lines)
+        atomic_write_text(VAULT_DIR / "00-AI-Memory-Snapshot.md", snap_text, allow_root_dashboard=True)
+        atomic_write_text(VAULT_DIR / "shared" / "00-AI-Memory-Snapshot.md", snap_text, allow_root_dashboard=True)
 
-    snap_text = "\n".join(snap_lines)
-    atomic_write_text(VAULT_DIR / "00-AI-Memory-Snapshot.md", snap_text, allow_root_dashboard=True)
-    atomic_write_text(VAULT_DIR / "shared" / "00-AI-Memory-Snapshot.md", snap_text, allow_root_dashboard=True)
+    if notes:
+        note_rows = conn.execute(
+            "SELECT path, scope, title, summary, tags, sort_order, updated_by, updated_at FROM notes ORDER BY scope ASC, path ASC"
+        ).fetchall()
+        positions = folder_positions(conn)
+        note_rows = sorted(note_rows, key=lambda r: (r["scope"], note_sort_key(r["path"], r["sort_order"], positions)))
+        idx_lines = [
+            "---",
+            "title: Unified Memory Index",
+            "type: memory-index",
+            f"updated_at: {now_local()}",
+            "---",
+            "",
+            "# Unified Obsidian Vault & Cross-Agent Memory Index",
+            "",
+            "- [[00-AI-Memory-Snapshot|00-AI-Memory-Snapshot.md]] — Live snapshot of active (`valid`) and historical (`invalid`/`superseded`) AI-to-AI facts",
+            *(f"- [[{path.removesuffix('.md')}|{path}]] — {label}" for path, label in DASHBOARD["pinned"]),
+            "",
+            "## Scope Access Rules (Single Unified Obsidian Vault)",
+            "",
+            "| Vault Path / Scope | Readable By | Writable By | Purpose |",
+            "| :--- | :--- | :--- | :--- |",
+            *(f"| `{s}` | All agents + Owner | All agents + Owner | Open to every agent |" for s in OPEN_SCOPES),
+            "| `agents/claude/` | All agents + Owner | **Claude only** (+ Owner) | Claude-specific memory & notes |",
+            "| `agents/chatgpt/` | All agents + Owner | **ChatGPT only** (+ Owner) | ChatGPT-specific memory & notes |",
+            "| `agents/antigravity/` | All agents + Owner | **Antigravity only** (+ Owner) | Antigravity-specific memory & notes |",
+            "| `agents/<hermes-subagent>/` | All agents + Owner | **That Hermes sub-agent only** (+ Owner) | Per-profile memory |",
+            "| `agents/{hermes,decisions,gotchas,playbooks,research}/` | All agents + Owner | **Any Hermes sub-agent** (+ Owner) | Shared Hermes engineering & ops knowledge |",
+            "| everything else (`daily/`, `inbox/`, other areas) | All agents + Owner | Owner"
+            + (f" (+ Hermes for {', '.join(f'`{s}`' for s in HERMES_EXTRA_WRITE)})" if HERMES_EXTRA_WRITE else "")
+            + " | Vault context indexed for AI search |",
+            "| `personal/*` | **Owner only** | **Owner only** | Strictly private; excluded from `vyn-memory` |",
+            "",
+            "## Indexed Vault & Study Documents by Scope",
+            "",
+        ]
+        if not note_rows:
+            idx_lines.append("_No Markdown notes indexed yet._")
+        else:
+            notes_by_scope: dict[str, list[sqlite3.Row]] = {}
+            for n in note_rows:
+                notes_by_scope.setdefault(n["scope"], []).append(n)
+            for scope, snotes in notes_by_scope.items():
+                idx_lines.append(f"### `{scope}`")
+                idx_lines.append("")
+                for n in snotes:
+                    summary_part = f" — {n['summary']}" if n["summary"] else ""
+                    idx_lines.append(
+                        f"- [[{n['path']}|{n['title']}]] (`{n['path']}`){summary_part} "
+                        f"*(updated by `{n['updated_by']}`, {n['updated_at']})*"
+                    )
+                idx_lines.append("")
 
-    idx_lines = [
-        "---",
-        "title: Unified Memory Index",
-        "type: memory-index",
-        f"updated_at: {now_local()}",
-        "---",
-        "",
-        "# Unified Obsidian Vault & Cross-Agent Memory Index",
-        "",
-        "- [[00-AI-Memory-Snapshot|00-AI-Memory-Snapshot.md]] — Live snapshot of active (`valid`) and historical (`invalid`/`superseded`) AI-to-AI facts",
-        *(f"- [[{path.removesuffix('.md')}|{path}]] — {label}" for path, label in DASHBOARD["pinned"]),
-        "",
-        "## Scope Access Rules (Single Unified Obsidian Vault)",
-        "",
-        "| Vault Path / Scope | Readable By | Writable By | Purpose |",
-        "| :--- | :--- | :--- | :--- |",
-        *(f"| `{s}` | All agents + Owner | All agents + Owner | Open to every agent |" for s in OPEN_SCOPES),
-        "| `agents/claude/` | All agents + Owner | **Claude only** (+ Owner) | Claude-specific memory & notes |",
-        "| `agents/chatgpt/` | All agents + Owner | **ChatGPT only** (+ Owner) | ChatGPT-specific memory & notes |",
-        "| `agents/antigravity/` | All agents + Owner | **Antigravity only** (+ Owner) | Antigravity-specific memory & notes |",
-        "| `agents/<hermes-subagent>/` | All agents + Owner | **That Hermes sub-agent only** (+ Owner) | Per-profile memory |",
-        "| `agents/{hermes,decisions,gotchas,playbooks,research}/` | All agents + Owner | **Any Hermes sub-agent** (+ Owner) | Shared Hermes engineering & ops knowledge |",
-        "| everything else (`daily/`, `inbox/`, other areas) | All agents + Owner | Owner"
-        + (f" (+ Hermes for {', '.join(f'`{s}`' for s in HERMES_EXTRA_WRITE)})" if HERMES_EXTRA_WRITE else "")
-        + " | Vault context indexed for AI search |",
-        "| `personal/*` | **Owner only** | **Owner only** | Strictly private; excluded from `vyn-memory` |",
-        "",
-        "## Indexed Vault & Study Documents by Scope",
-        "",
-    ]
-    if not notes:
-        idx_lines.append("_No Markdown notes indexed yet._")
-    else:
-        notes_by_scope: dict[str, list[sqlite3.Row]] = {}
-        for n in notes:
-            notes_by_scope.setdefault(n["scope"], []).append(n)
-        for scope, snotes in notes_by_scope.items():
-            idx_lines.append(f"### `{scope}`")
-            idx_lines.append("")
-            for n in snotes:
-                summary_part = f" — {n['summary']}" if n["summary"] else ""
-                idx_lines.append(
-                    f"- [[{n['path']}|{n['title']}]] (`{n['path']}`){summary_part} "
-                    f"*(updated by `{n['updated_by']}`, {n['updated_at']})*"
-                )
-            idx_lines.append("")
-
-    idx_text = "\n".join(idx_lines)
-    atomic_write_text(VAULT_DIR / "INDEX.md", idx_text, allow_root_dashboard=True)
-    atomic_write_text(VAULT_DIR / "shared" / "00-Memory-Index.md", idx_text, allow_root_dashboard=True)
+        idx_text = "\n".join(idx_lines)
+        atomic_write_text(VAULT_DIR / "INDEX.md", idx_text, allow_root_dashboard=True)
+        atomic_write_text(VAULT_DIR / "shared" / "00-Memory-Index.md", idx_text, allow_root_dashboard=True)
 
 
 
@@ -1764,7 +1853,7 @@ def op_remember_fact(
                 (new_id, actor, ts, ts, old_id),
             )
         conn.commit()
-        refresh_human_dashboards(conn)
+        refresh_human_dashboards(conn, notes=False)
         created = conn.execute("SELECT * FROM facts WHERE id = ?", (new_id,)).fetchone()
         # Surface any other active facts in the same scope that share keywords so agents catch contradictions early.
         fts_q = fts_query_tokens(f"{subj} {text}")
@@ -1914,7 +2003,7 @@ def op_forget_fact(
             (final_status, actor, (reason or "").strip(), ts, ts, int(fact_id)),
         )
         conn.commit()
-        refresh_human_dashboards(conn)
+        refresh_human_dashboards(conn, notes=False)
         updated = conn.execute("SELECT * FROM facts WHERE id = ?", (int(fact_id),)).fetchone()
         return {
             "status": final_status,
@@ -2034,7 +2123,7 @@ def op_write_note(
             book_order=_parse_book_order(meta_to_write),
         )
         conn.commit()
-        refresh_human_dashboards(conn)
+        refresh_human_dashboards(conn, facts=False)
         return {
             "status": "saved",
             "actor": actor,
@@ -2061,6 +2150,17 @@ def _order_arg(raw: object) -> int | None:
     return val
 
 
+def _note_target_slugs(rel_path: str) -> set[str]:
+    """Every wikilink slug form that can reference `rel_path` (full path, filename, path w/o .md, stem)."""
+    low = rel_path.lower()
+    name = Path(rel_path).name.lower()
+    slugs = {low, name}
+    if low.endswith(".md"):
+        slugs.add(low[:-3])
+        slugs.add(Path(rel_path).stem.lower())
+    return slugs
+
+
 def op_set_order(conn: sqlite3.Connection, actor: str, *, path: str, order: object) -> dict[str, object]:
     """Change only a note's `order:` front matter (its study position in its folder); the body is not touched."""
     val = _order_arg(order)
@@ -2075,14 +2175,14 @@ def op_set_order(conn: sqlite3.Connection, actor: str, *, path: str, order: obje
         check_write_permission(actor, infer_vault_scope(rel))
         meta, body = parse_frontmatter(read_vault_file(rel)[0].decode("utf-8", errors="replace"))
         meta["order"] = val
-        atomic_write_text(assert_safe_vault_path(VAULT_DIR / rel), format_frontmatter(meta, body))
+        final_text = format_frontmatter(meta, body)
+        atomic_write_text(assert_safe_vault_path(VAULT_DIR / rel), final_text)
         _VAULT_STAT_CACHE.pop(rel, None)
-        sync_vault_notes(conn)
-        refresh_human_dashboards(conn)
+        sha = hashlib.sha256(final_text.encode("utf-8")).hexdigest()
+        conn.execute("UPDATE notes SET sort_order = ?, sha256 = ? WHERE path = ?", (val, sha, rel))
+        conn.commit()
+        refresh_human_dashboards(conn, facts=False)
         return {"status": "ordered", "actor": actor, "path": rel, "order": val}
-
-
-_WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)((?:[|#][^\]]*)?)\]\]")
 
 
 def op_move_note(conn: sqlite3.Connection, actor: str, *, path: str, new_path: str) -> dict[str, object]:
@@ -2111,7 +2211,7 @@ def op_move_note(conn: sqlite3.Connection, actor: str, *, path: str, new_path: s
         dst = assert_safe_vault_path(VAULT_DIR / new_rel)
         if os.path.lexists(dst):
             raise MemoryError(f"{new_rel!r} already exists")
-        read_vault_file(old_rel)  # refuses symlinks and hard links
+        assert_plain_vault_file(old_rel)  # refuses symlinks and hard links without buffering file bytes
         *src_dirs, src_leaf = src.relative_to(VAULT_DIR.resolve()).parts
         *dst_dirs, dst_leaf = dst.relative_to(VAULT_DIR.resolve()).parts
         sfd, dfd = _vault_dir_fd(src_dirs), _vault_dir_fd(dst_dirs, create=True)
@@ -2121,17 +2221,33 @@ def op_move_note(conn: sqlite3.Connection, actor: str, *, path: str, new_path: s
             os.close(sfd)
             os.close(dfd)
         _VAULT_STAT_CACHE.pop(old_rel, None)
-        if new_ext == ".md":  # keep the study position even when it came from the old file name (00-*, 12-*)
+        if new_ext == ".md":  # keep study position and keep frontmatter scope accurate on cross-scope moves
             meta, body = parse_frontmatter(read_vault_file(new_rel)[0].decode("utf-8", errors="replace"))
+            fm_changed = False
             if _parse_sort_order(meta, new_rel) != int(old_row["sort_order"]):
                 meta["order"] = int(old_row["sort_order"])
+                fm_changed = True
+            if "scope" in meta and str(meta.get("scope") or "") != new_scope:
+                meta["scope"] = new_scope
+                fm_changed = True
+            if fm_changed:
                 atomic_write_text(dst, format_frontmatter(meta, body))
 
-        # Every way a link can name the file: full path, path without .md, file name, name without .md.
-        names = {old_rel.lower(): new_rel, Path(old_rel).name.lower(): Path(new_rel).name}
+        # Every way a link can name the file: full path, path without .md, and (only when unambiguous
+        # across the vault) bare filename / stem so unrelated folders' same-named notes aren't hijacked.
+        old_name_low = Path(old_rel).name.lower()
+        esc_old_name = _escape_like(old_name_low)
+        same_basename_others = conn.execute(
+            "SELECT 1 FROM notes WHERE path != ? AND (lower(path) = ? OR lower(path) LIKE ? ESCAPE '\\') LIMIT 1",
+            (old_rel, old_name_low, f"%/{esc_old_name}"),
+        ).fetchone()
+        names = {old_rel.lower(): new_rel}
         if old_ext == ".md":
             names[old_rel[:-3].lower()] = new_rel[:-3]
-            names[Path(old_rel).stem.lower()] = Path(new_rel).stem
+        if not same_basename_others:
+            names[old_name_low] = Path(new_rel).name
+            if old_ext == ".md":
+                names[Path(old_rel).stem.lower()] = Path(new_rel).stem
         sources = {
             str(r["source_path"])
             for r in conn.execute(
@@ -2159,7 +2275,7 @@ def op_move_note(conn: sqlite3.Connection, actor: str, *, path: str, new_path: s
                 _VAULT_STAT_CACHE.pop(rel, None)
                 updated.append(rel)
         sync_vault_notes(conn)
-        refresh_human_dashboards(conn)
+        refresh_human_dashboards(conn, facts=False)
         return {"status": "moved", "actor": actor, "from": old_rel, "to": new_rel, "scope": new_scope, "links_updated_in": updated}
 
 
@@ -2176,13 +2292,9 @@ def op_archive_note(conn: sqlite3.Connection, actor: str, *, path: str, reason: 
         if not row:
             raise MemoryError(f"Note {path!r} not found")
         src = assert_safe_vault_path(VAULT_DIR / rel)
-        read_vault_file(rel)  # refuses symlinks and hard links
+        assert_plain_vault_file(rel)  # refuses symlinks and hard links without buffering file bytes
 
-        ext = Path(rel).suffix.lower()
-        names = {rel.lower(), Path(rel).name.lower()}
-        if ext == ".md":
-            names.add(rel[:-3].lower())
-            names.add(Path(rel).stem.lower())
+        names = _note_target_slugs(rel)
         broken_backlinks = sorted(
             str(r["source_path"])
             for r in conn.execute(
@@ -2212,8 +2324,12 @@ def op_archive_note(conn: sqlite3.Connection, actor: str, *, path: str, reason: 
             os.close(dfd)
 
         _VAULT_STAT_CACHE.pop(rel, None)
-        sync_vault_notes(conn)
-        refresh_human_dashboards(conn)
+        conn.execute("DELETE FROM notes WHERE path = ?", (rel,))
+        conn.execute("DELETE FROM notes_fts WHERE path = ?", (rel,))
+        conn.execute("DELETE FROM note_links WHERE source_path = ?", (rel,))
+        conn.execute("DELETE FROM note_observations WHERE source_path = ?", (rel,))
+        conn.commit()
+        refresh_human_dashboards(conn, facts=False)
         trash_rel = "/".join([*trash_dirs, dst_leaf])
         return {
             "status": "archived",
@@ -2233,89 +2349,97 @@ def op_upload_document(
     filename: str,
     raw_bytes: bytes | None = None,
     base64_content: str = "",
-    scope: str = DEFAULT_SCOPE,
+    scope: str = "",
     title: str = "",
     summary: str = "",
     tags: list[str] | None = None,
 ) -> dict[str, object]:
     """Save a .pdf, .docx, .md, or .txt document into the vault and index its extracted Markdown into memory.db."""
-    with DB_LOCK:
-        raw_name = Path((filename or "").strip().replace("\\", "/")).name
-        if not raw_name:
-            raise MemoryError("filename is required")
-        ext_low = Path(raw_name).suffix.lower()
-        if ext_low == ".txt":
-            raw_name = f"{Path(raw_name).stem}.md"
-            ext_low = ".md"
-        if ext_low not in SUPPORTED_VAULT_EXTENSIONS:
-            raise MemoryError(
-                f"Unsupported document extension {ext_low!r}; supported extensions: {', '.join(SUPPORTED_VAULT_EXTENSIONS)}, .txt"
-            )
-        if raw_bytes is None:
-            b64_clean = re.sub(r"\s+", "", (base64_content or "").strip())
-            if b64_clean.startswith("data:") and "," in b64_clean:
-                b64_clean = b64_clean.split(",", 1)[1]
-            if not b64_clean:
-                raise MemoryError("Either raw_bytes or base64_content is required")
-            try:
-                raw_bytes = base64.b64decode(b64_clean, validate=False)
-            except Exception as exc:
-                raise MemoryError("Invalid base64_content payload") from exc
-        if not raw_bytes:
-            raise MemoryError("Uploaded document cannot be empty")
-        if len(raw_bytes) > MAX_UPLOAD_BODY_BYTES:
-            raise MemoryPayloadTooLargeError(f"Document exceeds maximum upload size of {MAX_UPLOAD_BODY_BYTES} bytes")
-
-        resolved_scope, rel_path = normalize_note_path(
-            raw_name,
-            explicit_scope=scope or DEFAULT_SCOPE,
-            allow_binary_ext=True,
+    cleaned_filename = (filename or "").strip().replace("\\", "/").lstrip("/")
+    if not cleaned_filename:
+        raise MemoryError("filename is required")
+    leaf_name = Path(cleaned_filename).name
+    if not leaf_name:
+        raise MemoryError("filename is required")
+    ext_low = Path(leaf_name).suffix.lower()
+    if ext_low == ".txt":
+        cleaned_filename = f"{cleaned_filename[:-4]}.md"
+        ext_low = ".md"
+    if ext_low not in SUPPORTED_VAULT_EXTENSIONS:
+        raise MemoryError(
+            f"Unsupported document extension {ext_low!r}; supported extensions: {', '.join(SUPPORTED_VAULT_EXTENSIONS)}, .txt"
         )
-        check_write_permission(actor, resolved_scope)
-        check_write_permission(actor, infer_vault_scope(rel_path))
-        if ext_low == ".md":
-            text_content = raw_bytes.decode("utf-8", errors="replace")
-            return op_write_note(
-                conn,
-                actor,
-                path=rel_path,
-                content=text_content,
-                title=title,
-                scope=resolved_scope,
-                summary=summary,
-                tags=tags,
-                mode="replace",
-            )
+    if raw_bytes is None:
+        b64_clean = re.sub(r"\s+", "", (base64_content or "").strip())
+        if b64_clean.startswith("data:") and "," in b64_clean:
+            b64_clean = b64_clean.split(",", 1)[1]
+        if not b64_clean:
+            raise MemoryError("Either raw_bytes or base64_content is required")
+        try:
+            raw_bytes = base64.b64decode(b64_clean, validate=False)
+        except Exception as exc:
+            raise MemoryError("Invalid base64_content payload") from exc
+    if not raw_bytes:
+        raise MemoryError("Uploaded document cannot be empty")
+    if len(raw_bytes) > MAX_UPLOAD_BODY_BYTES:
+        raise MemoryPayloadTooLargeError(f"Document exceeds maximum upload size of {MAX_UPLOAD_BODY_BYTES} bytes")
 
-        if ext_low == ".pdf":
-            if b"%PDF-" not in raw_bytes[:1024]:
-                raise MemoryError("Invalid PDF file: missing %PDF- header")
-        elif ext_low == ".docx":
-            if raw_bytes[:4] != b"PK\x03\x04":
-                raise MemoryError("Invalid DOCX file: missing ZIP header")
-            try:
-                with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf_check:
-                    if len(zf_check.infolist()) > MAX_DOCX_ZIP_ENTRIES:
-                        raise MemoryError(f"Invalid DOCX file: exceeds {MAX_DOCX_ZIP_ENTRIES:,} ZIP entries")
-                    if "word/document.xml" not in zf_check.namelist():
-                        raise MemoryError("Invalid DOCX file: missing word/document.xml stream")
-            except zipfile.BadZipFile as exc:
-                raise MemoryError("Invalid DOCX file: corrupt ZIP archive") from exc
+    explicit_scope = (scope or "").strip()
+    if not explicit_scope and "/" not in cleaned_filename:
+        explicit_scope = DEFAULT_SCOPE
+    resolved_scope, rel_path = normalize_note_path(
+        cleaned_filename,
+        explicit_scope=explicit_scope,
+        allow_binary_ext=True,
+    )
+    check_write_permission(actor, resolved_scope)
+    check_write_permission(actor, infer_vault_scope(rel_path))
+    if ext_low == ".md":
+        text_content = raw_bytes.decode("utf-8", errors="replace")
+        return op_write_note(
+            conn,
+            actor,
+            path=rel_path,
+            content=text_content,
+            title=title,
+            scope=resolved_scope,
+            summary=summary,
+            tags=tags,
+            mode="replace",
+        )
 
-        target = assert_safe_vault_path(VAULT_DIR / rel_path)
+    if ext_low == ".pdf":
+        if b"%PDF-" not in raw_bytes[:1024]:
+            raise MemoryError("Invalid PDF file: missing %PDF- header")
+    elif ext_low == ".docx":
+        if raw_bytes[:4] != b"PK\x03\x04":
+            raise MemoryError("Invalid DOCX file: missing ZIP header")
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf_check:
+                if len(zf_check.infolist()) > MAX_DOCX_ZIP_ENTRIES:
+                    raise MemoryError(f"Invalid DOCX file: exceeds {MAX_DOCX_ZIP_ENTRIES:,} ZIP entries")
+                if "word/document.xml" not in zf_check.namelist():
+                    raise MemoryError("Invalid DOCX file: missing word/document.xml stream")
+        except zipfile.BadZipFile as exc:
+            raise MemoryError("Invalid DOCX file: corrupt ZIP archive") from exc
+
+    # CPU-heavy SHA-256 and PDF/DOCX text extraction run outside DB_LOCK.
+    target = assert_safe_vault_path(VAULT_DIR / rel_path)
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+    ext_tag = "docx" if ext_low == ".docx" else "pdf"
+    if ext_tag == "docx":
+        extracted_title, extracted_body = extract_docx_markdown(target, raw_bytes)
+    else:
+        extracted_title, extracted_body = extract_pdf_markdown(target, raw_bytes)
+
+    final_title = title.strip() or extracted_title
+    final_summary = summary.strip() or f"{ext_tag.upper()} document ({len(raw_bytes) / 1024:.1f} KB)"
+    final_tags = list(dict.fromkeys([*(tags or []), ext_tag, "binary-doc"]))
+    ts = now_local()
+
+    with DB_LOCK:
         atomic_write_bytes(target, raw_bytes)
         _VAULT_STAT_CACHE.pop(rel_path, None)
-        sha = hashlib.sha256(raw_bytes).hexdigest()
-        ext_tag = "docx" if ext_low == ".docx" else "pdf"
-        if ext_tag == "docx":
-            extracted_title, extracted_body = extract_docx_markdown(target, raw_bytes)
-        else:
-            extracted_title, extracted_body = extract_pdf_markdown(target, raw_bytes)
-
-        final_title = title.strip() or extracted_title
-        final_summary = summary.strip() or f"{ext_tag.upper()} document ({len(raw_bytes) / 1024:.1f} KB)"
-        final_tags = list(dict.fromkeys([*(tags or []), ext_tag, "binary-doc"]))
-        ts = now_local()
         index_note_row(
             conn,
             rel_path,
@@ -2330,7 +2454,7 @@ def op_upload_document(
             sort_order=_parse_sort_order({}, rel_path),
         )
         conn.commit()
-        refresh_human_dashboards(conn)
+        refresh_human_dashboards(conn, facts=False)
         return {
             "status": "uploaded",
             "actor": actor,
@@ -2349,6 +2473,37 @@ def _escape_like(val: str) -> str:
     return (val or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _build_note_path_lookup(conn: sqlite3.Connection) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Single-query lookup tables for O(1) outgoing wikilink resolution: exact lowercase path -> path, and basename -> paths."""
+    exact: dict[str, str] = {}
+    by_name: dict[str, list[str]] = {}
+    for (pth,) in conn.execute("SELECT path FROM notes").fetchall():
+        p = str(pth)
+        low = p.lower()
+        exact[low] = p
+        if low.endswith(".md"):
+            exact.setdefault(low[:-3], p)
+        name = Path(p).name.lower()
+        by_name.setdefault(name, []).append(p)
+        if name.endswith(".md"):
+            by_name.setdefault(name[:-3], []).append(p)
+    return exact, by_name
+
+
+def _resolve_outgoing_slug(lookup: tuple[dict[str, str], dict[str, list[str]]], slug: str) -> list[str]:
+    exact, by_name = lookup
+    s = (slug or "").strip().lower()
+    if not s:
+        return []
+    s_clean = s.removesuffix(".md")
+    hit = exact.get(s) or exact.get(s_clean) or exact.get(f"{s_clean}.md")
+    if hit:
+        return [hit]
+    if "/" in s_clean:
+        return []  # qualified path must not fall back to unrelated folders' same-named files
+    return list(dict.fromkeys(by_name.get(s, []) + by_name.get(s_clean, [])))
+
+
 def op_read_note(conn: sqlite3.Connection, path: str) -> dict[str, object]:
     with DB_LOCK:
         sync_vault_notes(conn)
@@ -2357,19 +2512,22 @@ def op_read_note(conn: sqlite3.Connection, path: str) -> dict[str, object]:
             raise MemoryError("path is required")
         if cleaned.split("/")[0].lower() == "personal":
             raise MemoryPermissionError("Directory 'personal' is strictly private and not accessible via vyn-memory")
-        row = conn.execute("SELECT * FROM notes WHERE path = ?", (cleaned,)).fetchone()
-        if not row and not cleaned.lower().endswith(SUPPORTED_VAULT_EXTENSIONS):
+        cleaned_low = cleaned.lower()
+        row = conn.execute("SELECT * FROM notes WHERE lower(path) = ?", (cleaned_low,)).fetchone()
+        if not row and not cleaned_low.endswith(SUPPORTED_VAULT_EXTENSIONS):
             for ext in SUPPORTED_VAULT_EXTENSIONS:
-                row = conn.execute("SELECT * FROM notes WHERE path = ?", (f"{cleaned}{ext}",)).fetchone()
+                row = conn.execute("SELECT * FROM notes WHERE lower(path) = ?", (f"{cleaned_low}{ext}",)).fetchone()
                 if row:
                     break
         if not row:
             try:
                 _, norm_rel = normalize_note_path(cleaned, allow_binary_ext=True)
-                row = conn.execute("SELECT * FROM notes WHERE path = ?", (norm_rel,)).fetchone()
+                row = conn.execute("SELECT * FROM notes WHERE lower(path) = ?", (norm_rel.lower(),)).fetchone()
+            except MemoryPermissionError:
+                raise
             except MemoryError:
                 row = None
-        if not row:
+        if not row and "/" not in cleaned:
             stem = Path(cleaned).stem.lower()
             if re.search(r"[a-z0-9]", stem):
                 esc_stem = _escape_like(stem)
@@ -2388,30 +2546,27 @@ def op_read_note(conn: sqlite3.Connection, path: str) -> dict[str, object]:
             raise MemoryError(f"Note {path!r} not found")
         assert_safe_vault_path(VAULT_DIR / str(row["path"]))
 
-        stem_lower = Path(row["path"]).stem.lower()
         outgoing_rows = conn.execute(
             "SELECT target_slug, relation_type FROM note_links WHERE source_path = ?",
             (row["path"],),
         ).fetchall()
         outgoing = [r["target_slug"] for r in outgoing_rows]
         relations = [{"target": r["target_slug"], "relation": r["relation_type"]} for r in outgoing_rows]
+        target_slugs = sorted(_note_target_slugs(str(row["path"])))
+        slug_ph = ",".join("?" for _ in target_slugs)
         backlinks = [
             r["source_path"]
             for r in conn.execute(
-                "SELECT source_path FROM note_links WHERE target_slug IN (?, ?)",
-                (stem_lower, row["path"].lower().removesuffix(".md")),
+                f"SELECT DISTINCT source_path FROM note_links WHERE target_slug IN ({slug_ph})",
+                tuple(target_slugs),
             ).fetchall()
         ]
         # 1-hop connected note summaries (Basic Memory style graph neighborhood)
         connected_paths = set(backlinks)
-        for slug in outgoing:
-            slug_clean = slug.removesuffix(".md")
-            esc_slug_name = _escape_like(Path(slug_clean).name)
-            for m in conn.execute(
-                "SELECT path FROM notes WHERE lower(path) IN (?, ?) OR lower(path) LIKE ? ESCAPE '\\'",
-                (f"{slug_clean}.md", slug_clean, f"%/{esc_slug_name}.md"),
-            ).fetchall():
-                connected_paths.add(m["path"])
+        if outgoing:
+            lookup = _build_note_path_lookup(conn)
+            for slug in outgoing:
+                connected_paths.update(_resolve_outgoing_slug(lookup, str(slug)))
         connected_paths.discard(row["path"])
         connected_notes = []
         if connected_paths:
@@ -2484,40 +2639,37 @@ def op_build_context(
         try:
             root_note = op_read_note(conn, cleaned)
             frontier_paths.add(str(root_note["path"]))
+        except MemoryPermissionError:
+            raise
         except MemoryError:
             root_note = None
 
         visited_paths: set[str] = set(frontier_paths)
         graph_edges: list[dict[str, str]] = []
+        lookup = _build_note_path_lookup(conn) if frontier_paths else ({}, {})
 
         for _ in range(hops):
             if not frontier_paths:
                 break
             next_frontier: set[str] = set()
             for src in sorted(frontier_paths):
-                stem_lower = Path(src).stem.lower()
-                no_ext = src.lower().removesuffix(".md")
                 # Outgoing edges from src
                 for r in conn.execute(
                     "SELECT target_slug, relation_type FROM note_links WHERE source_path = ?",
                     (src,),
                 ).fetchall():
-                    slug = str(r["target_slug"]).removesuffix(".md")
                     rel_t = str(r["relation_type"])
-                    esc_slug_name = _escape_like(Path(slug).name)
-                    for m in conn.execute(
-                        "SELECT path FROM notes WHERE lower(path) IN (?, ?) OR lower(path) LIKE ? ESCAPE '\\'",
-                        (f"{slug}.md", slug, f"%/{esc_slug_name}.md"),
-                    ).fetchall():
-                        dst = str(m["path"])
+                    for dst in _resolve_outgoing_slug(lookup, str(r["target_slug"])):
                         graph_edges.append({"source": src, "relation": rel_t, "target": dst})
                         if dst not in visited_paths:
                             visited_paths.add(dst)
                             next_frontier.add(dst)
                 # Incoming backlinks to src
+                slugs = sorted(_note_target_slugs(src))
+                slug_ph = ",".join("?" for _ in slugs)
                 for r in conn.execute(
-                    "SELECT source_path, relation_type FROM note_links WHERE target_slug IN (?, ?)",
-                    (stem_lower, no_ext),
+                    f"SELECT DISTINCT source_path, relation_type FROM note_links WHERE target_slug IN ({slug_ph})",
+                    tuple(slugs),
                 ).fetchall():
                     in_src = str(r["source_path"])
                     rel_t = str(r["relation_type"])
@@ -2730,7 +2882,9 @@ def op_check_links(conn: sqlite3.Connection, *, scope: str = "", limit: int = 50
         slug = str(r["target_slug"]).strip().lower()
         rel_type = str(r["relation_type"] or "links_to")
         slug_clean = slug.removesuffix(".md")
-        matched = target_map.get(slug) or target_map.get(slug_clean) or target_map.get(Path(slug_clean).name)
+        matched = target_map.get(slug) or target_map.get(slug_clean) or (
+            target_map.get(Path(slug_clean).name) if "/" not in slug_clean else None
+        )
         if matched:
             has_outgoing.add(src)
             for dst in matched:
@@ -2756,6 +2910,18 @@ def op_check_links(conn: sqlite3.Connection, *, scope: str = "", limit: int = 50
     }
 
 
+def _fact_filter_sql(prefix: str, norm_scope: str, category: str, val_mode: str) -> tuple[str, list[object]]:
+    where, params = _scope_sql(f"{prefix}scope", norm_scope)
+    if category.strip():
+        where += f" AND {prefix}category = ?"
+        params.append(category.strip().lower())
+    if val_mode == "valid":
+        where += f" AND {prefix}status = 'active'"
+    elif val_mode == "invalid":
+        where += f" AND {prefix}status != 'active'"
+    return where, params
+
+
 def _query_recent_facts(
     conn: sqlite3.Connection,
     *,
@@ -2765,19 +2931,8 @@ def _query_recent_facts(
     limit: int = 40,
 ) -> list[dict[str, object]]:
     """Fetch recent facts for a scope without scanning notes/observations (used by non-search dashboard renders)."""
-    sql_facts = "SELECT * FROM facts WHERE 1=1"
-    params_f: list[object] = []
-    where, args = _scope_sql("scope", norm_scope)
-    sql_facts += where
-    params_f.extend(args)
-    if category.strip():
-        sql_facts += " AND category = ?"
-        params_f.append(category.strip().lower())
-    if val_mode == "valid":
-        sql_facts += " AND status = 'active'"
-    elif val_mode == "invalid":
-        sql_facts += " AND status != 'active'"
-    sql_facts += " ORDER BY id DESC LIMIT ?"
+    where, params_f = _fact_filter_sql("", norm_scope, category, val_mode)
+    sql_facts = f"SELECT * FROM facts WHERE 1=1{where} ORDER BY id DESC LIMIT ?"
     params_f.append(limit)
     with DB_LOCK:
         rows = conn.execute(sql_facts, params_f).fetchall()
@@ -2785,7 +2940,7 @@ def _query_recent_facts(
 
 
 def fts_query_tokens(query: str) -> str:
-    words = re.findall(r"[a-zA-Z0-9_]+", query or "")
+    words = re.findall(r"\w+", query or "", flags=re.UNICODE)
     if not words:
         return ""
     return " OR ".join(f'"{w}"*' for w in words[:12])
@@ -2807,32 +2962,22 @@ def op_search(
         cap = max(1, min(int(limit or 15), 50))
         off = max(0, min(int(offset or 0), 10_000))
         norm_scope = normalize_scope(scope) if (scope or "").strip() else ""
-        fts_q = fts_query_tokens(query)
+        raw_query = (query or "").strip()
+        fts_q = fts_query_tokens(raw_query)
         val_mode = (validity or ("all" if include_history else "valid")).strip().lower()
         if val_mode not in ("valid", "invalid", "all"):
             val_mode = "valid"
 
         if fts_q:
-            sql_facts = """
+            where_f, params_f_extra = _fact_filter_sql("f.", norm_scope, category, val_mode)
+            sql_facts = f"""
                 SELECT f.*
                 FROM facts_fts fts
                 JOIN facts f ON f.id = fts.rowid
-                WHERE facts_fts MATCH ?
+                WHERE facts_fts MATCH ?{where_f}
+                ORDER BY bm25(facts_fts), f.id DESC LIMIT ?
             """
-            params_f: list[object] = [fts_q]
-            where, args = _scope_sql("f.scope", norm_scope)
-            sql_facts += where
-            params_f.extend(args)
-            if category.strip():
-                sql_facts += " AND f.category = ?"
-                params_f.append(category.strip().lower())
-            if val_mode == "valid":
-                sql_facts += " AND f.status = 'active'"
-            elif val_mode == "invalid":
-                sql_facts += " AND f.status != 'active'"
-            sql_facts += " ORDER BY bm25(facts_fts), f.id DESC LIMIT ?"
-            params_f.append(cap)
-            fact_rows = conn.execute(sql_facts, params_f).fetchall()
+            fact_rows = conn.execute(sql_facts, [fts_q, *params_f_extra, cap]).fetchall()
 
             sql_notes_where = """
                 FROM notes_fts
@@ -2851,22 +2996,17 @@ def op_search(
                 + " ORDER BY bm25(notes_fts) LIMIT ? OFFSET ?"
             )
             note_rows = conn.execute(sql_notes, [*params_n, cap, off]).fetchall()
+        elif raw_query:
+            # Non-empty query with no searchable tokens (e.g. "???") must return empty results, not the whole vault.
+            fact_rows = []
+            notes_total = 0
+            note_rows = []
         else:
-            sql_facts = "SELECT * FROM facts WHERE 1=1"
-            params_f = []
-            where, args = _scope_sql("scope", norm_scope)
-            sql_facts += where
-            params_f.extend(args)
-            if category.strip():
-                sql_facts += " AND category = ?"
-                params_f.append(category.strip().lower())
-            if val_mode == "valid":
-                sql_facts += " AND status = 'active'"
-            elif val_mode == "invalid":
-                sql_facts += " AND status != 'active'"
-            sql_facts += " ORDER BY id DESC LIMIT ?"
-            params_f.append(cap)
-            fact_rows = conn.execute(sql_facts, params_f).fetchall()
+            where_f, params_f = _fact_filter_sql("", norm_scope, category, val_mode)
+            fact_rows = conn.execute(
+                f"SELECT * FROM facts WHERE 1=1{where_f} ORDER BY id DESC LIMIT ?",
+                [*params_f, cap],
+            ).fetchall()
 
             sql_notes_where = "FROM notes WHERE 1=1"
             params_n = []
@@ -2973,7 +3113,26 @@ def op_briefing(
                 "SELECT * FROM facts WHERE status != 'active' ORDER BY updated_at DESC, id DESC LIMIT 20"
             ).fetchall()
         ]
-        notes = op_list_notes(conn)["notes"]
+        notes_total = int(conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0])
+        scope_where, scope_params = _scope_sql("scope", project_scope, hide_books=False)
+        focus_note_rows = conn.execute(
+            f"SELECT path, scope, title, summary, tags, sort_order, updated_by, updated_at FROM notes "
+            f"WHERE 1=1{scope_where} ORDER BY updated_at DESC, path ASC LIMIT 40",
+            scope_params,
+        ).fetchall()
+        focus_notes_index = [
+            {
+                "path": r["path"],
+                "scope": r["scope"],
+                "title": r["title"],
+                "summary": r["summary"],
+                "tags": json.loads(r["tags"] or "[]"),
+                "order": r["sort_order"],
+                "updated_by": r["updated_by"],
+                "updated_at": r["updated_at"],
+            }
+            for r in focus_note_rows
+        ]
 
         agent_buckets: dict[str, list[dict[str, object]]] = {}
         for f in active_facts:
@@ -3011,12 +3170,8 @@ def op_briefing(
             "recent_invalidated_and_superseded_facts": recent_invalid_or_superseded,
             # The focus scope's newest notes only: the whole vault index (531 notes, ~60k tokens)
             # made every briefing expensive. memory_list_notes / list-notes gives the rest.
-            "notes_total": len(notes),
-            "notes_index": sorted(
-                (n for n in notes if n["scope"] == project_scope or str(n["scope"]).startswith(f"{project_scope}/")),
-                key=lambda n: str(n.get("updated_at") or ""),
-                reverse=True,
-            )[:40],
+            "notes_total": notes_total,
+            "notes_index": focus_notes_index,
         }
 
 
@@ -3439,7 +3594,7 @@ def call_mcp_tool(conn: sqlite3.Connection, actor: str, name: str, arguments: di
             effective_actor,
             filename=str(args.get("filename") or ""),
             base64_content=str(args.get("base64_content") or ""),
-            scope=str(args.get("scope") or DEFAULT_SCOPE),
+            scope=str(args.get("scope") or ""),
             title=str(args.get("title") or ""),
             summary=str(args.get("summary") or ""),
             tags=tags,
@@ -3632,13 +3787,32 @@ _SUPERSCRIPT_DIGITS = str.maketrans("0123456789+-nN", "⁰¹²³⁴⁵⁶⁷⁸�
 _SUBSCRIPT_DIGITS = str.maketrans("0123456789+-", "₀₁₂₃₄₅₆₇₈₉₊₋")
 
 
+_LATEX_SYMBOL_DICT = dict(_LATEX_SYMBOL_MAP)
+_LATEX_ALPHA_RE = re.compile(
+    "(?:"
+    + "|".join(
+        re.escape(k)
+        for k in sorted((k for k in _LATEX_SYMBOL_DICT if k[1:].isalpha()), key=len, reverse=True)
+    )
+    + r")(?![A-Za-z])"
+)
+
+
+def _replace_latex_symbols(text: str) -> str:
+    if "\\" not in text:
+        return text
+    out = _LATEX_ALPHA_RE.sub(lambda m: _LATEX_SYMBOL_DICT[m.group(0)], text)
+    if r"\%" in out:
+        out = out.replace(r"\%", "%")
+    return out
+
+
 def _clean_latex_fragment(expr: str) -> str:
     """Convert an inline LaTeX math fragment into clean human-readable Unicode."""
     out = expr.strip()
     out = re.sub(r"\\(?:text|mathrm|mathbf|mathit)\{([^{}]*)\}", r"\1", out)
     out = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1/\2)", out)
-    for src, dst in _LATEX_SYMBOL_MAP:
-        out = out.replace(src, dst)
+    out = _replace_latex_symbols(out)
     out = re.sub(
         r"\^\{([0-9+\-nN]+)\}",
         lambda m: m.group(1).translate(_SUPERSCRIPT_DIGITS),
@@ -3681,10 +3855,7 @@ def _clean_latex_inline(text: str) -> str:
         ),
         text,
     )
-    for src, dst in _LATEX_SYMBOL_MAP:
-        if src in cleaned:
-            cleaned = cleaned.replace(src, dst)
-    return cleaned
+    return _replace_latex_symbols(cleaned)
 
 
 def _heading_slug(text: str, index: int) -> str:
@@ -3781,23 +3952,21 @@ def render_markdown_html(md_text: str, prefix: str = "") -> str:
             clean_note = raw_target.split("#", 1)[0].strip().lstrip("./").removeprefix("memory/")
             return _stash_link(f'<a class="wikilink" href="{safe_prefix}?note={urllib.parse.quote(clean_note)}">{label_html}</a>')
 
+        def _render_wikilink(m: re.Match) -> str:
+            raw_target = _restore_raw_codes(html.unescape(m.group(1))).strip().removeprefix("memory/")
+            label_html = m.group(2) if m.group(2) is not None else m.group(1)
+            note_part, _, frag = raw_target.partition("#")
+            note_clean = note_part.strip()
+            if not note_clean and frag:
+                return _stash_link(f'<a class="wikilink" href="#{html.escape(frag, quote=True)}">{label_html}</a>')
+            return _stash_link(
+                f'<a class="wikilink" href="{safe_prefix}?note={urllib.parse.quote(note_clean)}">{label_html}</a>'
+            )
+
         with_code_tokens = re.sub(r"`([^`]+)`", _stash_code, clean_s)
         humanized = _clean_latex_inline(with_code_tokens)
         escaped = html.escape(humanized)
-        escaped = re.sub(
-            r"\[\[([^\]|]+)\|([^\]]+)\]\]",
-            lambda m: _stash_link(
-                f'<a class="wikilink" href="{safe_prefix}?note={urllib.parse.quote(_restore_raw_codes(html.unescape(m.group(1))).strip().removeprefix("memory/"))}">{m.group(2)}</a>'
-            ),
-            escaped,
-        )
-        escaped = re.sub(
-            r"\[\[([^\]]+)\]\]",
-            lambda m: _stash_link(
-                f'<a class="wikilink" href="{safe_prefix}?note={urllib.parse.quote(_restore_raw_codes(html.unescape(m.group(1))).strip().removeprefix("memory/"))}">{m.group(1)}</a>'
-            ),
-            escaped,
-        )
+        escaped = re.sub(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]", _render_wikilink, escaped)
         escaped = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", _render_md_link_local, escaped)
         escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
         escaped = re.sub(r"~~([^~]+)~~", r"<del>\1</del>", escaped)
@@ -3832,7 +4001,7 @@ def render_markdown_html(md_text: str, prefix: str = "") -> str:
             out.append("<hr>")
             continue
         if stripped.startswith("|") and stripped.endswith("|"):
-            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            cells = [c.strip().replace(r"\|", "|") for c in re.split(r"(?<!\\)\|", stripped.strip("|"))]
             if all(re.match(r"^:?-{2,}:?$", c) for c in cells):
                 continue
             if not in_table:
@@ -4545,10 +4714,6 @@ DASHBOARD_CSS = (
     .tag-seq-card:hover .seq-num { background: var(--canvas); border-color: var(--accent-border); color: var(--accent); }
     .tag-seq-body { flex: 1 1 auto; min-width: 0; }
     .result-tag { font-size: 0.74rem; font-weight: 600; color: var(--muted); background: var(--panel); padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); }
-    @media (prefers-reduced-motion: reduce) {
-      html { scroll-behavior: auto; }
-      .folder-row, .filter-chip, .tag-chip, .doc-tag-pill, .label-dir-pill, .result-card { transition: none; }
-    }
     @media (max-width: 768px) {
       header { padding: 8px 12px; gap: 6px; }
       .brand-wrap { gap: 5px; }
@@ -6319,6 +6484,7 @@ def _prune_oauth_tables(conn: sqlite3.Connection) -> None:
         ("oauth_codes", "code_hash", "expires_at", MAX_OAUTH_CODES),
         ("oauth_tokens", "token_hash", "created_at", MAX_OAUTH_TOKENS),
         ("web_auth_states", "state_hash", "expires_at", MAX_WEB_AUTH_STATES),
+        ("web_sessions", "token_hash", "created_at", MAX_OAUTH_TOKENS),
         ("device_codes", "device_hash", "expires_at", MAX_DEVICE_CODES),
     ):
         count = int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
@@ -6364,7 +6530,7 @@ def _parse_multipart_upload(raw_body: bytes, content_type: str) -> tuple[dict[st
         field_name = m_name.group(1)
         m_file = re.search(r'\bfilename="([^"]*)"', hdr_text)
         if m_file is not None:
-            filename = Path(m_file.group(1)).name
+            filename = Path(m_file.group(1).replace("\\", "/")).name
             file_bytes = body
         else:
             fields[field_name] = body.decode("utf-8", errors="replace").strip()
@@ -6704,14 +6870,12 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
         if parsed.path != "/mcp":
             self.send_json(405, {"error": "Method not allowed"})
             return
-        conn: sqlite3.Connection = self.server.db  # type: ignore[attr-defined]
         ip = self.client_ip()
         if _is_rate_limited(ip):
             self.send_json(429, {"error": "Too many failed authentication attempts; try again in 5 minutes."})
             return
-        if not self.authenticate(conn):
-            _record_auth_failure(ip)
-            self.send_json(401, {"error": "Unauthorized"})
+        _, _, actor = self.parse_route_and_auth(allow_cookie=False)
+        if not self.require_auth(actor):
             return
         _clear_auth_failures(ip)
         self.send_json(200, {"ok": True})
@@ -6851,7 +7015,8 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "public, max-age=86400")
             self.end_headers()
-            self.wfile.write(data)
+            if getattr(self, "command", "GET") != "HEAD":
+                self.wfile.write(data)
             return
 
         if route == "/.well-known/oauth-protected-resource":
@@ -7017,32 +7182,39 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
                 self.send_json(404, {"error": "Vault document not found"}, cors=False)
                 return
             try:
-                data_bytes = read_vault_file(rel)[0]
+                fh, st = open_vault_file(rel)
             except MemoryError as exc:
                 self.send_json(exc.status, {"error": str(exc)}, cors=False)
                 return
-            low_name = full.name.lower()
-            safe_fname = re.sub(r"[^a-zA-Z0-9._-]", "_", full.name)
-            if low_name.endswith(".pdf"):
-                ctype = "application/pdf"
-                disp = f'inline; filename="{safe_fname}"'
-            elif low_name.endswith(".docx"):
-                ctype = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                disp = f'attachment; filename="{safe_fname}"'
-            else:
-                ctype = "text/markdown; charset=utf-8"
-                disp = f'inline; filename="{safe_fname}"'
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data_bytes)))
-            self.send_header("Content-Disposition", disp)
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
-            self.send_header("X-Frame-Options", "DENY")
-            self.end_headers()
-            if getattr(self, "command", "GET") != "HEAD":
-                self.wfile.write(data_bytes)
+            try:
+                low_name = full.name.lower()
+                safe_fname = re.sub(r"[^a-zA-Z0-9._-]", "_", full.name)
+                if low_name.endswith(".pdf"):
+                    ctype = "application/pdf"
+                    disp = f'inline; filename="{safe_fname}"'
+                elif low_name.endswith(".docx"):
+                    ctype = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                    disp = f'attachment; filename="{safe_fname}"'
+                else:
+                    ctype = "text/markdown; charset=utf-8"
+                    disp = f'inline; filename="{safe_fname}"'
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(st.st_size))
+                self.send_header("Content-Disposition", disp)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+                self.send_header("X-Frame-Options", "DENY")
+                self.end_headers()
+                if getattr(self, "command", "GET") != "HEAD":
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            finally:
+                fh.close()
             return
 
         def arg(*names: str, default: str = "") -> str:
@@ -7084,13 +7256,25 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/sse":
+            if getattr(self, "command", "GET") == "HEAD":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                return
             session_id = secrets.token_hex(16)
             q_chan: queue.Queue[str | None] = queue.Queue(maxsize=64)
+            too_many = False
             with SSE_LOCK:
                 if len(SSE_SESSIONS) >= MAX_SSE_SESSIONS:
-                    self.send_json(429, {"error": "Too many active SSE sessions"})
-                    return
-                SSE_SESSIONS[session_id] = (actor, q_chan)
+                    too_many = True
+                else:
+                    SSE_SESSIONS[session_id] = (actor, q_chan)
+            if too_many:
+                self.send_json(429, {"error": "Too many active SSE sessions"})
+                return
             msg_endpoint = f"/messages?session_id={session_id}"
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -7432,6 +7616,15 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
 
             grant_type = (form.get("grant_type") or ["authorization_code"])[0].strip()
             req_client_id = (form.get("client_id") or [""])[0].strip()
+            if not req_client_id:
+                auth_hdr = (self.headers.get("Authorization") or "").strip()
+                if auth_hdr.lower().startswith("basic "):
+                    try:
+                        decoded_basic = base64.b64decode(auth_hdr[6:].strip(), validate=True).decode("utf-8")
+                        if ":" in decoded_basic:
+                            req_client_id = urllib.parse.unquote_plus(decoded_basic.split(":", 1)[0]).strip()
+                    except Exception:
+                        pass
 
             if grant_type == "refresh_token":
                 raw_refresh = (form.get("refresh_token") or [""])[0].strip()
@@ -7439,6 +7632,9 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
                     self.send_json(400, {"error": "invalid_grant", "error_description": "Missing refresh_token"})
                     return
                 refresh_hash = hashlib.sha256(raw_refresh.encode()).hexdigest()
+                resp_status = 200
+                resp_payload: dict[str, object] = {}
+                auth_failed = False
                 with DB_LOCK:
                     _prune_oauth_tables(conn)
                     tok_row = conn.execute(
@@ -7450,44 +7646,49 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
                         or tok_row["expires_at"] < time.time()
                         or not oauth_parent_valid(str(tok_row["parent"]), str(tok_row["actor"]))
                     ):
-                        self.send_json(400, {"error": "invalid_grant"})
-                        return
-                    if req_client_id and tok_row["client_id"] and req_client_id != tok_row["client_id"]:
-                        self.send_json(400, {"error": "invalid_grant", "error_description": "client_id mismatch"})
-                        return
-                    conn.execute("DELETE FROM oauth_tokens WHERE token_hash = ?", (tok_row["token_hash"],))
-                    access_token = secrets.token_urlsafe(32)
-                    new_refresh = "vmr_" + secrets.token_urlsafe(32)
-                    now_ts = time.time()
-                    conn.execute(
-                        """
-                        INSERT INTO oauth_tokens(token_hash, refresh_hash, actor, client_id, resource, parent, label, last_used, created_at, expires_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            hashlib.sha256(access_token.encode()).hexdigest(),
-                            hashlib.sha256(new_refresh.encode()).hexdigest(),
-                            tok_row["actor"],
-                            tok_row["client_id"],
-                            tok_row["resource"],
-                            tok_row["parent"],
-                            tok_row["label"],
-                            now_ts,
-                            tok_row["created_at"],
-                            now_ts + 86400 * 365,
-                        ),
-                    )
-                    conn.commit()
-                self.send_json(
-                    200,
-                    {
-                        "access_token": access_token,
-                        "refresh_token": new_refresh,
-                        "token_type": "Bearer",
-                        "expires_in": 86400 * 365,
-                        "scope": "memory",
-                    },
-                )
+                        conn.commit()
+                        resp_status, resp_payload, auth_failed = 400, {"error": "invalid_grant"}, True
+                    elif req_client_id and tok_row["client_id"] and req_client_id != tok_row["client_id"]:
+                        conn.commit()
+                        resp_status, resp_payload, auth_failed = (
+                            400,
+                            {"error": "invalid_grant", "error_description": "client_id mismatch"},
+                            True,
+                        )
+                    else:
+                        conn.execute("DELETE FROM oauth_tokens WHERE token_hash = ?", (tok_row["token_hash"],))
+                        access_token = secrets.token_urlsafe(32)
+                        new_refresh = "vmr_" + secrets.token_urlsafe(32)
+                        now_ts = time.time()
+                        conn.execute(
+                            """
+                            INSERT INTO oauth_tokens(token_hash, refresh_hash, actor, client_id, resource, parent, label, last_used, created_at, expires_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                hashlib.sha256(access_token.encode()).hexdigest(),
+                                hashlib.sha256(new_refresh.encode()).hexdigest(),
+                                tok_row["actor"],
+                                tok_row["client_id"],
+                                tok_row["resource"],
+                                tok_row["parent"],
+                                tok_row["label"],
+                                now_ts,
+                                tok_row["created_at"],
+                                now_ts + 86400 * 365,
+                            ),
+                        )
+                        conn.commit()
+                        resp_payload = {
+                            "access_token": access_token,
+                            "refresh_token": new_refresh,
+                            "token_type": "Bearer",
+                            "expires_in": 86400 * 365,
+                            "scope": "memory",
+                        }
+                if auth_failed:
+                    _record_auth_failure(ip)
+                self.send_json(resp_status, resp_payload)
                 return
 
             code = (form.get("code") or [""])[0].strip()
@@ -7497,64 +7698,77 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
                 self.send_json(400, {"error": "invalid_grant", "error_description": "Missing code or valid PKCE code_verifier"})
                 return
             code_hash = hashlib.sha256(code.encode()).hexdigest()
+            resp_status = 200
+            resp_payload = {}
+            auth_failed = False
             with DB_LOCK:
                 _prune_oauth_tables(conn)
                 row = conn.execute("SELECT * FROM oauth_codes WHERE code_hash = ?", (code_hash,)).fetchone()
                 if not row or row["expires_at"] < time.time() or not oauth_parent_valid(str(row["parent"]), str(row["actor"])):
-                    _record_auth_failure(ip)
-                    self.send_json(400, {"error": "invalid_grant"})
-                    return
-                conn.execute("DELETE FROM oauth_codes WHERE code_hash = ?", (code_hash,))
-                conn.commit()
-                if not row["code_challenge"]:
-                    _record_auth_failure(ip)
-                    self.send_json(400, {"error": "invalid_grant", "error_description": "PKCE challenge required"})
-                    return
-                if row["client_id"] and req_client_id != row["client_id"]:
-                    _record_auth_failure(ip)
-                    self.send_json(400, {"error": "invalid_grant", "error_description": "client_id mismatch"})
-                    return
-                if row["redirect_uri"] and req_redirect_uri != row["redirect_uri"]:
-                    _record_auth_failure(ip)
-                    self.send_json(400, {"error": "invalid_grant", "error_description": "redirect_uri mismatch"})
-                    return
-                digest = hashlib.sha256(verifier.encode("ascii")).digest()
-                computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-                if not hmac.compare_digest(computed, str(row["code_challenge"])):
-                    _record_auth_failure(ip)
-                    self.send_json(400, {"error": "invalid_grant", "error_description": "PKCE mismatch"})
-                    return
-                access_token = secrets.token_urlsafe(32)
-                refresh_token = "vmr_" + secrets.token_urlsafe(32)
-                now_ts = time.time()
-                conn.execute(
-                    """
-                    INSERT INTO oauth_tokens(token_hash, refresh_hash, actor, client_id, resource, parent, label, created_at, expires_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        hashlib.sha256(access_token.encode()).hexdigest(),
-                        hashlib.sha256(refresh_token.encode()).hexdigest(),
-                        row["actor"],
-                        row["client_id"],
-                        row["resource"],
-                        row["parent"],
-                        f'{urllib.parse.urlsplit(str(row["redirect_uri"])).hostname} connector',
-                        now_ts,
-                        now_ts + 86400 * 365,
-                    ),
-                )
-                conn.commit()
-            self.send_json(
-                200,
-                {
-                    "access_token": access_token,
-                    "refresh_token": refresh_token,
-                    "token_type": "Bearer",
-                    "expires_in": 86400 * 365,
-                    "scope": "memory",
-                },
-            )
+                    conn.commit()
+                    resp_status, resp_payload, auth_failed = 400, {"error": "invalid_grant"}, True
+                else:
+                    conn.execute("DELETE FROM oauth_codes WHERE code_hash = ?", (code_hash,))
+                    conn.commit()
+                    if not row["code_challenge"]:
+                        resp_status, resp_payload, auth_failed = (
+                            400,
+                            {"error": "invalid_grant", "error_description": "PKCE challenge required"},
+                            True,
+                        )
+                    elif row["client_id"] and req_client_id != row["client_id"]:
+                        resp_status, resp_payload, auth_failed = (
+                            400,
+                            {"error": "invalid_grant", "error_description": "client_id mismatch"},
+                            True,
+                        )
+                    elif row["redirect_uri"] and req_redirect_uri != row["redirect_uri"]:
+                        resp_status, resp_payload, auth_failed = (
+                            400,
+                            {"error": "invalid_grant", "error_description": "redirect_uri mismatch"},
+                            True,
+                        )
+                    else:
+                        digest = hashlib.sha256(verifier.encode("ascii")).digest()
+                        computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+                        if not hmac.compare_digest(computed, str(row["code_challenge"])):
+                            resp_status, resp_payload, auth_failed = (
+                                400,
+                                {"error": "invalid_grant", "error_description": "PKCE mismatch"},
+                                True,
+                            )
+                        else:
+                            access_token = secrets.token_urlsafe(32)
+                            refresh_token = "vmr_" + secrets.token_urlsafe(32)
+                            now_ts = time.time()
+                            conn.execute(
+                                """
+                                INSERT INTO oauth_tokens(token_hash, refresh_hash, actor, client_id, resource, parent, label, created_at, expires_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    hashlib.sha256(access_token.encode()).hexdigest(),
+                                    hashlib.sha256(refresh_token.encode()).hexdigest(),
+                                    row["actor"],
+                                    row["client_id"],
+                                    row["resource"],
+                                    row["parent"],
+                                    f'{urllib.parse.urlsplit(str(row["redirect_uri"])).hostname} connector',
+                                    now_ts,
+                                    now_ts + 86400 * 365,
+                                ),
+                            )
+                            conn.commit()
+                            resp_payload = {
+                                "access_token": access_token,
+                                "refresh_token": refresh_token,
+                                "token_type": "Bearer",
+                                "expires_in": 86400 * 365,
+                                "scope": "memory",
+                            }
+            if auth_failed:
+                _record_auth_failure(ip)
+            self.send_json(resp_status, resp_payload)
             return
 
         if route == "/device/code":  # RFC 8628-style login for a device; the owner approves it at /device
@@ -7567,6 +7781,7 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
             device_code = secrets.token_urlsafe(32)
             letters = "".join(secrets.choice(USER_CODE_ALPHABET) for _ in range(8))
             user_code = f"{letters[:4]}-{letters[4:]}"
+            rate_limited = False
             with DB_LOCK:
                 _prune_oauth_tables(conn)
                 # ponytail: count only unanswered (actor = '') rows so denied/approved codes free their slot immediately
@@ -7574,13 +7789,16 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
                 ip_pending = conn.execute("SELECT COUNT(*) FROM device_codes WHERE actor = '' AND ip = ?", (ip,)).fetchone()[0]
                 if total_pending >= MAX_PENDING_DEVICE_CODES or ip_pending >= MAX_PENDING_DEVICE_CODES_PER_IP:
                     conn.commit()
-                    self.send_json(429, {"error": "slow_down", "error_description": "Too many pending logins; try again later."})
-                    return
-                conn.execute(
-                    "INSERT INTO device_codes(device_hash, user_code, label, role_hint, ip, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
-                    (hashlib.sha256(device_code.encode()).hexdigest(), user_code, label, _device_role_hint(label), ip, time.time() + 600),
-                )
-                conn.commit()
+                    rate_limited = True
+                else:
+                    conn.execute(
+                        "INSERT INTO device_codes(device_hash, user_code, label, role_hint, ip, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (hashlib.sha256(device_code.encode()).hexdigest(), user_code, label, _device_role_hint(label), ip, time.time() + 600),
+                    )
+                    conn.commit()
+            if rate_limited:
+                self.send_json(429, {"error": "slow_down", "error_description": "Too many pending logins; try again later."})
+                return
             self.send_json(200, {
                 "device_code": device_code,
                 "user_code": user_code,
@@ -7598,35 +7816,47 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
                 self.send_json(exc.status, {"error": "invalid_request", "error_description": str(exc)})
                 return
             device_hash = hashlib.sha256(str((body if isinstance(body, dict) else {}).get("device_code") or "").encode()).hexdigest()
+            resp_status = 200
+            resp_payload = {}
+            auth_failed = False
             with DB_LOCK:
-                _prune_oauth_tables(conn)
+                now_ts = time.time()
                 row = conn.execute("SELECT * FROM device_codes WHERE device_hash = ?", (device_hash,)).fetchone()
                 if not row:
+                    resp_status, resp_payload, auth_failed = 400, {"error": "expired_token"}, True
+                elif float(row["expires_at"]) <= now_ts:
+                    _prune_oauth_tables(conn)
                     conn.commit()
-                    _record_auth_failure(ip)
-                    self.send_json(400, {"error": "expired_token"})
-                    return
-                if not row["actor"]:
-                    conn.commit()
-                    self.send_json(400, {"error": "authorization_pending"})
-                    return
-                conn.execute("DELETE FROM device_codes WHERE device_hash = ?", (device_hash,))
-                if row["actor"] == "denied" or not oauth_parent_valid(str(row["parent"]), str(row["actor"])):
-                    conn.commit()
-                    self.send_json(400, {"error": "access_denied"})
-                    return
-                token = "vmd_" + secrets.token_urlsafe(32)
-                now_ts = time.time()
-                conn.execute(
-                    """
-                    INSERT INTO oauth_tokens(token_hash, actor, client_id, parent, label, last_used, created_at, expires_at)
-                    VALUES (?, ?, 'device', ?, ?, ?, ?, ?)
-                    """,
-                    (hashlib.sha256(token.encode()).hexdigest(), row["actor"], row["parent"], row["label"],
-                     now_ts, now_ts, now_ts + DEVICE_TOKEN_TTL),
-                )
-                conn.commit()
-            self.send_json(200, {"access_token": token, "token_type": "Bearer", "actor": row["actor"], "expires_in": DEVICE_TOKEN_TTL})
+                    resp_status, resp_payload, auth_failed = 400, {"error": "expired_token"}, True
+                elif not row["actor"]:
+                    # Read-only fast path for 5s authorization_pending polls (no write tx).
+                    resp_status, resp_payload = 400, {"error": "authorization_pending"}
+                else:
+                    _prune_oauth_tables(conn)
+                    conn.execute("DELETE FROM device_codes WHERE device_hash = ?", (device_hash,))
+                    if row["actor"] == "denied" or not oauth_parent_valid(str(row["parent"]), str(row["actor"])):
+                        conn.commit()
+                        resp_status, resp_payload = 400, {"error": "access_denied"}
+                    else:
+                        token = "vmd_" + secrets.token_urlsafe(32)
+                        conn.execute(
+                            """
+                            INSERT INTO oauth_tokens(token_hash, actor, client_id, parent, label, last_used, created_at, expires_at)
+                            VALUES (?, ?, 'device', ?, ?, ?, ?, ?)
+                            """,
+                            (hashlib.sha256(token.encode()).hexdigest(), row["actor"], row["parent"], row["label"],
+                             now_ts, now_ts, now_ts + DEVICE_TOKEN_TTL),
+                        )
+                        conn.commit()
+                        resp_payload = {
+                            "access_token": token,
+                            "token_type": "Bearer",
+                            "actor": row["actor"],
+                            "expires_in": DEVICE_TOKEN_TTL,
+                        }
+            if auth_failed:
+                _record_auth_failure(ip)
+            self.send_json(resp_status, resp_payload)
             return
 
         if route == "/device":
@@ -7810,7 +8040,7 @@ class MemoryHTTPHandler(BaseHTTPRequestHandler):
                     effective_actor,
                     filename=str(data.get("filename") or ""),
                     base64_content=str(data.get("base64_content") or ""),
-                    scope=str(data.get("scope") or DEFAULT_SCOPE),
+                    scope=str(data.get("scope") or ""),
                     title=str(data.get("title") or ""),
                     summary=str(data.get("summary") or ""),
                     tags=tags,
@@ -7859,26 +8089,29 @@ def run_self_check(conn: sqlite3.Connection) -> int:
 
 def main(argv: list[str]) -> int:
     conn = open_db()
-    if "--stdio" in argv:
-        actor = os.environ.get("MEMORY_ACTOR", "antigravity").strip().lower()
-        sub = os.environ.get("MEMORY_SUBAGENT", "").strip().lower()
-        effective = normalize_actor(actor, sub) if sub else actor
-        seed_initial_scaffold(conn)
-        return run_stdio_server(conn, effective)
-    if "check" in argv:
-        return run_self_check(conn)
-
-    seed_initial_scaffold(conn)
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), MemoryHTTPHandler)
-    server.db = conn  # type: ignore[attr-defined]
-    print(f"vyn-memory listening on 0.0.0.0:{PORT} (vault={VAULT_DIR}, data={DATA_DIR})", flush=True)
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        if "--stdio" in argv:
+            actor = os.environ.get("MEMORY_ACTOR", "antigravity").strip().lower()
+            sub = os.environ.get("MEMORY_SUBAGENT", "").strip().lower()
+            effective = normalize_actor(actor, sub) if sub else actor
+            seed_initial_scaffold(conn)
+            return run_stdio_server(conn, effective)
+        if "check" in argv:
+            return run_self_check(conn)
+
+        seed_initial_scaffold(conn)
+        server = ThreadingHTTPServer(("0.0.0.0", PORT), MemoryHTTPHandler)
+        server.db = conn  # type: ignore[attr-defined]
+        print(f"vyn-memory listening on 0.0.0.0:{PORT} (vault={VAULT_DIR}, data={DATA_DIR})", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+        return 0
     finally:
-        server.server_close()
-    return 0
+        conn.close()
 
 
 if __name__ == "__main__":

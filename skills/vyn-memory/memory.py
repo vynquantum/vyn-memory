@@ -96,6 +96,18 @@ DEFAULT_URL = (
 ).rstrip("/")
 
 
+def _detect_client_role() -> str:
+    actor = os.environ.get("MEMORY_ACTOR", "").strip().lower()
+    path = str(SCRIPT_PATH)
+    if actor == "claude" or "/.claude/" in path:
+        return "claude"
+    if actor in ("chatgpt", "codex") or "/.codex/" in path:
+        return "chatgpt"
+    if actor == "antigravity" or "/.gemini/" in path:
+        return "antigravity"
+    return ""
+
+
 def resolve_token_and_mode() -> tuple[str, bool]:
     env_hermes = os.environ.get("MEMORY_HERMES_TOKEN", "").strip()
     if env_hermes:
@@ -105,12 +117,11 @@ def resolve_token_and_mode() -> tuple[str, bool]:
             found = _read_key_from_env_file(candidate, "MEMORY_HERMES_TOKEN")
             if found:
                 return found, True
-    script_str = str(SCRIPT_PATH)
-    actor_env = os.environ.get("MEMORY_ACTOR", "").strip().lower()
+    role = _detect_client_role()
     preferred_keys = ["MEMORY_ANTIGRAVITY_TOKEN", "MEMORY_CLAUDE_TOKEN", "MEMORY_CHATGPT_TOKEN"]
-    if actor_env == "claude" or "/.claude/" in script_str:
+    if role == "claude":
         preferred_keys = ["MEMORY_CLAUDE_TOKEN", "MEMORY_ANTIGRAVITY_TOKEN", "MEMORY_CHATGPT_TOKEN"]
-    elif actor_env in ("chatgpt", "codex") or "/.codex/" in script_str:
+    elif role == "chatgpt":
         preferred_keys = ["MEMORY_CHATGPT_TOKEN", "MEMORY_ANTIGRAVITY_TOKEN", "MEMORY_CLAUDE_TOKEN"]
     for key in preferred_keys:
         val = os.environ.get(key, "").strip() or _read_host_memory_key(key)
@@ -151,15 +162,7 @@ def api_post(path: str, payload: dict[str, object], subagent: str = "", auth: bo
 
 
 def detect_app() -> str:
-    actor = os.environ.get("MEMORY_ACTOR", "").strip().lower()
-    path = str(SCRIPT_PATH)
-    if actor == "claude" or "/.claude/" in path:
-        return "Claude Code"
-    if actor in ("chatgpt", "codex") or "/.codex/" in path:
-        return "Codex"
-    if actor == "antigravity" or "/.gemini/" in path:
-        return "Antigravity"
-    return "memory.py"
+    return {"claude": "Claude Code", "chatgpt": "Codex", "antigravity": "Antigravity"}.get(_detect_client_role(), "memory.py")
 
 
 def login(url: str = "") -> dict[str, object]:
@@ -184,10 +187,16 @@ def login(url: str = "") -> dict[str, object]:
         old = target.read_text(encoding="utf-8").splitlines() if target.exists() else []
         kept = [ln for ln in old if not ln.strip().startswith((f"{key}=", "MEMORY_HUB_URL="))]
         target.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write("\n".join([*kept, f"MEMORY_HUB_URL={hub_url}", f"{key}={got['access_token']}"]) + "\n")
-        os.chmod(target, 0o600)
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("\n".join([*kept, f"MEMORY_HUB_URL={hub_url}", f"{key}={got['access_token']}"]) + "\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, target)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
         return {"ok": True, "app": info["app"], "acts_as": got["actor"], "hub_url": hub_url, "saved_to": str(target)}
     raise ValueError("Login was not approved within 10 minutes; run login again.")
 
@@ -379,6 +388,9 @@ def main() -> int:
         src = Path(args.file_path).expanduser().resolve()
         if not src.is_file():
             raise ValueError(f"File not found: {src}")
+        max_upload_bytes = 32 * 1024 * 1024
+        if src.stat().st_size > max_upload_bytes:
+            raise ValueError(f"File exceeds maximum upload size of {max_upload_bytes} bytes: {src}")
         tags = [t.strip() for t in args.tags.split(",") if t.strip()]
         res = api_post(
             "/api/v1/upload",

@@ -2483,6 +2483,182 @@ class TestVynMemory(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_simplify_regressions(self) -> None:
+        # 1. Scope normalization for bare 'agents'/'agent' and Hermes 'main' alias
+        self.assertEqual(self.srv.normalize_scope("agents"), "agents")
+        self.assertEqual(self.srv.normalize_scope("agent"), "agents")
+        self.assertEqual(self.srv.infer_vault_scope("agents/main/note.md"), "agents/default")
+
+        # 2. normalize_note_path('.') raises MemoryError instead of IndexError
+        for bad in (".", "./", "./.", "/"):
+            with self.assertRaises(self.srv.MemoryError):
+                self.srv.normalize_note_path(bad)
+
+        # 3. Frontmatter: Obsidian block YAML tags, EOF ---, empty block, and round-trip quoting
+        meta_block, body_block = self.srv.parse_frontmatter(
+            "---\ntitle: \"[Draft] Note\"\ntags:\n  - alpha\n  - \"beta\"\n---"
+        )
+        self.assertEqual(meta_block["title"], "[Draft] Note")
+        self.assertEqual(meta_block["tags"], ["alpha", "beta"])
+        self.assertEqual(body_block, "")
+        meta_empty, body_empty = self.srv.parse_frontmatter("---\n---\n# Hello\n")
+        self.assertEqual(meta_empty, {})
+        self.assertIn("# Hello", body_empty)
+        roundtrip_text = self.srv.format_frontmatter(
+            {"title": '[Draft] Use "quotes"', "summary": "ok", "tags": ["t1"]},
+            "# Body\n",
+        )
+        rt_meta, _ = self.srv.parse_frontmatter(roundtrip_text)
+        self.assertEqual(rt_meta["title"], '[Draft] Use "quotes"')
+
+        # 4. Wikilinks: case-insensitive read, qualified link scoping, backlinks, and broken qualified link check
+        self.srv.op_write_note(
+            self.conn, "claude",
+            path="projects/alpha/target.md",
+            content="# Alpha Target\n",
+            scope="projects/alpha",
+        )
+        self.srv.op_write_note(
+            self.conn, "claude",
+            path="projects/beta/target.md",
+            content="# Beta Target\n",
+            scope="projects/beta",
+        )
+        self.srv.op_write_note(
+            self.conn, "claude",
+            path="projects/alpha/caller.md",
+            content="# Caller\n\nSee [[projects/alpha/target]] and [[projects/missing/target]].\n",
+            scope="projects/alpha",
+        )
+        ci_note = self.srv.op_read_note(self.conn, "PROJECTS/ALPHA/TARGET.MD")
+        self.assertEqual(ci_note["path"], "projects/alpha/target.md")
+        self.assertIn("projects/alpha/caller.md", ci_note["backlinks"])
+        caller_note = self.srv.op_read_note(self.conn, "projects/alpha/caller.md")
+        self.assertEqual([n["path"] for n in caller_note["connected_notes"]], ["projects/alpha/target.md"])
+        chk = self.srv.op_check_links(self.conn, scope="projects/alpha")
+        broken_slugs = [b["target_slug"] for b in chk["broken_links"]]
+        self.assertIn("projects/missing/target", broken_slugs)
+
+        # 5. Move note: cross-scope updates frontmatter scope, and ambiguous bare [[target]] is not rewritten
+        self.srv.op_write_note(
+            self.conn, "claude",
+            path="projects/alpha/ambig.md",
+            content="# Ambig\n\nBare [[target]] and exact [[projects/alpha/target]].\n",
+            scope="projects/alpha",
+        )
+        moved = self.srv.op_move_note(
+            self.conn, "claude",
+            path="projects/alpha/target.md",
+            new_path="career/gamma/moved-target.md",
+        )
+        self.assertEqual(moved["scope"], "career/gamma")
+        moved_disk = (self.vault_dir / "career/gamma/moved-target.md").read_text(encoding="utf-8")
+        moved_meta, _ = self.srv.parse_frontmatter(moved_disk)
+        self.assertEqual(moved_meta["scope"], "career/gamma")
+        ambig_disk = (self.vault_dir / "projects/alpha/ambig.md").read_text(encoding="utf-8")
+        self.assertIn("Bare [[target]]", ambig_disk)
+        self.assertIn("exact [[career/gamma/moved-target]]", ambig_disk)
+
+        # 6. Markdown rendering: [[note#Heading|Label]], escaped \| pipes, and LaTeX vs Windows path
+        html_wl = self.srv.render_markdown_html(
+            "See [[projects/alpha/ambig#Top|Jump]]\n\n| Expr | Note |\n| --- | --- |\n| a \\| b | ok |\n",
+            {},
+        )
+        self.assertIn("Jump</a>", html_wl)
+        self.assertNotIn("[[", html_wl)
+        self.assertIn("<td>a | b</td><td>ok</td>", html_wl)
+        self.assertEqual(self.srv._clean_latex_inline(r"$a \leq b \geq c \neq d$"), "a ≤ b ≥ c ≠ d")
+        self.assertEqual(self.srv._clean_latex_inline(r"C:\tools\new_file.txt"), r"C:\tools\new_file.txt")
+
+        # 7. Punctuation-only search returns empty instead of dumping the vault
+        punct = self.srv.op_search(self.conn, query="??? !!!")
+        self.assertEqual(punct["facts"], [])
+        self.assertEqual(punct["notes"], [])
+
+        # 8. Upload with vault-path filename and empty scope preserves folder
+        up_vault = self.srv.op_upload_document(
+            self.conn,
+            "claude",
+            filename="projects/alpha/sub-upload.md",
+            base64_content=base64.b64encode(b"# Sub Upload\n\nBody.\n").decode("ascii"),
+            scope="",
+        )
+        self.assertEqual(up_vault["path"], "projects/alpha/sub-upload.md")
+        self.assertEqual(up_vault["scope"], "projects/alpha")
+
+        # 9. Expired OAuth token must not update last_used
+        expired_tok = "vmt_expired_regression_test"
+        exp_hash = hashlib.sha256(expired_tok.encode()).hexdigest()
+        with self.srv.DB_LOCK:
+            self.conn.execute(
+                "INSERT INTO oauth_tokens(token_hash, actor, client_id, parent, label, last_used, created_at, expires_at) VALUES (?, 'claude', 'c1', 'claude', 'exp', 0, 100, 101)",
+                (exp_hash,),
+            )
+            self.conn.commit()
+        self.assertIsNone(self.srv.resolve_actor_from_token(expired_tok, self.conn))
+        last_used = self.conn.execute(
+            "SELECT last_used FROM oauth_tokens WHERE token_hash = ?", (exp_hash,)
+        ).fetchone()[0]
+        self.assertEqual(last_used, 0)
+
+        # 10. Live HTTP: DELETE /mcp (401 / 200 / 405), HEAD /favicon.ico (0 bytes), OAuth Basic client_id
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), self.srv.MemoryHTTPHandler)
+        httpd.db = self.conn  # type: ignore[attr-defined]
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
+                urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", method="DELETE"))
+            self.assertEqual(ctx_unauth.exception.code, 401)
+            ctx_unauth.exception.close()
+
+            auth_h = {"Authorization": f"Bearer {self.env_patch['MEMORY_CLAUDE_TOKEN']}"}
+            with urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", method="DELETE", headers=auth_h)) as r_del:
+                self.assertEqual(r_del.status, 200)
+                self.assertEqual(json.loads(r_del.read().decode()), {"ok": True})
+
+            with self.assertRaises(urllib.error.HTTPError) as ctx_405:
+                urllib.request.urlopen(urllib.request.Request(f"{base}/api/v1/briefing", method="DELETE", headers=auth_h))
+            self.assertEqual(ctx_405.exception.code, 405)
+            ctx_405.exception.close()
+
+            with urllib.request.urlopen(urllib.request.Request(f"{base}/favicon.ico", method="HEAD")) as r_fav:
+                self.assertEqual(r_fav.status, 200)
+                self.assertEqual(r_fav.read(), b"")
+
+            # OAuth token exchange with Authorization: Basic client_id
+            verifier = "basic-auth-pkce-verifier-0123456789-abcdefgh"
+            challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+            code_raw = "basic-auth-test-code"
+            claude_parent = "role:" + hashlib.sha256(self.env_patch["MEMORY_CLAUDE_TOKEN"].encode()).hexdigest()
+            with self.srv.DB_LOCK:
+                self.conn.execute(
+                    "INSERT INTO oauth_codes(code_hash, actor, client_id, redirect_uri, code_challenge, resource, parent, expires_at) VALUES (?, 'claude', 'basic-client', 'https://chatgpt.com/cb', ?, '', ?, ?)",
+                    (hashlib.sha256(code_raw.encode()).hexdigest(), challenge, claude_parent, time.time() + 300),
+                )
+                self.conn.commit()
+            basic_hdr = "Basic " + base64.b64encode(b"basic-client:unused-secret").decode("ascii")
+            tok_req = urllib.request.Request(
+                f"{base}/oauth/token",
+                data=urllib.parse.urlencode({
+                    "grant_type": "authorization_code",
+                    "code": code_raw,
+                    "code_verifier": verifier,
+                    "redirect_uri": "https://chatgpt.com/cb",
+                }).encode(),
+                headers={"Authorization": basic_hdr},
+                method="POST",
+            )
+            with urllib.request.urlopen(tok_req) as r_tok:
+                tok_data = json.loads(r_tok.read().decode())
+                self.assertEqual(self.srv.resolve_actor_from_token(tok_data["access_token"], self.conn), "claude")
+        finally:
+            self.srv._clear_auth_failures("127.0.0.1")
+            httpd.shutdown()
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
